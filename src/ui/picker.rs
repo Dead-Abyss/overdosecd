@@ -54,10 +54,11 @@ pub enum RunAction {
         force: bool,
     },
 
-    /// Add or remove an alias or tag.
+    /// Add or remove an alias or tag across every target id (marked rows or
+    /// the highlighted project).
     Term {
         kind: TermKind,
-        id: String,
+        ids: Vec<String>,
         value: String,
         add: bool,
     },
@@ -100,8 +101,8 @@ pub enum Mode {
 pub struct Prompt {
     pub kind: PromptKind,
     pub input: String,
-    /// The project a target-needing prompt applies to.
-    pub target: Option<String>,
+    /// The project ids a target-needing prompt applies to.
+    pub targets: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -205,7 +206,7 @@ impl Picker {
             prompt: Prompt {
                 kind: PromptKind::Add,
                 input: String::new(),
-                target: None,
+                targets: Vec::new(),
             },
             palette: Palette::default(),
             confirm: None,
@@ -527,7 +528,7 @@ impl Picker {
     pub(crate) fn enter_add(&mut self) {
         if let Some(home) = self.selected_home() {
             let path = home.path.display().to_string();
-            self.open_prompt_with(PromptKind::Add, None, path);
+            self.open_prompt_with(PromptKind::Add, Vec::new(), path);
             return;
         }
         self.enter_add_with(std::env::current_dir().ok());
@@ -541,7 +542,7 @@ impl Picker {
         } else {
             self.query.trim().to_owned()
         };
-        self.open_prompt_with(PromptKind::Add, None, prefill);
+        self.open_prompt_with(PromptKind::Add, Vec::new(), prefill);
     }
 
     /// Inserts pasted text into the active input, dropping dangerous
@@ -596,8 +597,12 @@ impl Picker {
     }
 
     /// Handles a mouse event: the wheel moves the current view's highlight, a
-    /// left click selects the row under the pointer.
+    /// left click selects the row under the pointer. Ignored behind active
+    /// confirmations, help, or prompts so stray clicks cannot mutate selection.
     pub fn handle_mouse(&mut self, event: MouseEvent) -> Outcome {
+        if self.confirm.is_some() || matches!(self.mode, Mode::Help | Mode::Prompt) {
+            return Outcome::Continue;
+        }
         match event.kind {
             MouseEventKind::ScrollDown => match self.mode {
                 Mode::Health => self.move_health(MOUSE_SCROLL_STEP),
@@ -780,7 +785,7 @@ impl Picker {
             // contain those two letters; the help line says so.
             KeyCode::Char('j') | KeyCode::Down => self.move_palette(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_palette(-1),
-            KeyCode::Char(ch) if !ctrl => {
+            KeyCode::Char(ch) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
                 self.palette.query.push(ch);
                 self.palette.selected = 0;
                 Outcome::Continue
@@ -907,10 +912,26 @@ impl Picker {
         self.set_mode(self.return_mode);
     }
 
-    /// Opens a prompt for the highlighted project.
+    /// Opens a prompt for the highlighted project (or marked rows for
+    /// alias/tag actions).
     fn open_prompt(&mut self, kind: PromptKind) -> Outcome {
         if kind == PromptKind::Repath {
             return self.open_repath_prompt();
+        }
+        if matches!(
+            kind,
+            PromptKind::AliasAdd
+                | PromptKind::AliasRemove
+                | PromptKind::TagAdd
+                | PromptKind::TagRemove
+        ) {
+            let ids = self.targets();
+            if ids.is_empty() {
+                self.no_target();
+                return Outcome::Continue;
+            }
+            self.open_prompt_with(kind, ids, String::new());
+            return Outcome::Continue;
         }
 
         let Some(project) = self.selected_project() else {
@@ -927,7 +948,7 @@ impl Picker {
             | PromptKind::TagRemove
             | PromptKind::Repath => String::new(),
         };
-        self.open_prompt_with(kind, Some(id), prefill);
+        self.open_prompt_with(kind, vec![id], prefill);
         Outcome::Continue
     }
 
@@ -941,11 +962,11 @@ impl Picker {
             return Outcome::Continue;
         };
         let (id, path) = (stale.id.clone(), stale.path.display().to_string());
-        self.open_prompt_with(PromptKind::Repath, Some(id), path);
+        self.open_prompt_with(PromptKind::Repath, vec![id], path);
         Outcome::Continue
     }
 
-    fn open_prompt_with(&mut self, kind: PromptKind, target: Option<String>, prefill: String) {
+    fn open_prompt_with(&mut self, kind: PromptKind, targets: Vec<String>, prefill: String) {
         self.return_mode = match self.mode {
             Mode::Palette | Mode::Health => Mode::Nav,
             mode => mode,
@@ -953,7 +974,7 @@ impl Picker {
         self.prompt = Prompt {
             kind,
             input: prefill,
-            target,
+            targets,
         };
         self.set_mode(Mode::Prompt);
     }
@@ -961,7 +982,7 @@ impl Picker {
     fn submit_prompt(&mut self) -> Outcome {
         let input = self.prompt.input.trim().to_owned();
         let kind = self.prompt.kind;
-        let target = self.prompt.target.clone();
+        let targets = self.prompt.targets.clone();
 
         if input.is_empty() {
             self.set_status("enter a value first", true);
@@ -970,14 +991,14 @@ impl Picker {
 
         match kind {
             PromptKind::Add => Outcome::Run(RunAction::Add { path: input }),
-            PromptKind::Repath => match target {
+            PromptKind::Repath => match targets.into_iter().next() {
                 Some(id) => Outcome::Run(RunAction::Repath { id, path: input }),
                 None => {
                     self.no_target();
                     Outcome::Continue
                 }
             },
-            PromptKind::Rename => match target {
+            PromptKind::Rename => match targets.into_iter().next() {
                 Some(id) => Outcome::Run(RunAction::Rename {
                     id,
                     name: input,
@@ -989,10 +1010,10 @@ impl Picker {
                 }
             },
             PromptKind::AliasAdd | PromptKind::AliasRemove => {
-                self.term_action(TermKind::Alias, kind, target, input)
+                self.term_action(TermKind::Alias, kind, targets, input)
             }
             PromptKind::TagAdd | PromptKind::TagRemove => {
-                self.term_action(TermKind::Tag, kind, target, input)
+                self.term_action(TermKind::Tag, kind, targets, input)
             }
         }
     }
@@ -1001,17 +1022,17 @@ impl Picker {
         &mut self,
         term: TermKind,
         kind: PromptKind,
-        target: Option<String>,
+        ids: Vec<String>,
         value: String,
     ) -> Outcome {
-        let Some(id) = target else {
+        if ids.is_empty() {
             self.no_target();
             return Outcome::Continue;
-        };
+        }
         let add = matches!(kind, PromptKind::AliasAdd | PromptKind::TagAdd);
         Outcome::Run(RunAction::Term {
             kind: term,
-            id,
+            ids,
             value,
             add,
         })
@@ -1448,7 +1469,7 @@ mod tests {
             picker.handle_key(key(KeyCode::Enter)),
             Outcome::Run(RunAction::Term {
                 kind: TermKind::Alias,
-                id: "alpha".to_owned(),
+                ids: vec!["alpha".to_owned()],
                 value: "a".to_owned(),
                 add: true,
             })
@@ -1463,7 +1484,7 @@ mod tests {
             picker.handle_key(key(KeyCode::Enter)),
             Outcome::Run(RunAction::Term {
                 kind: TermKind::Tag,
-                id: "alpha".to_owned(),
+                ids: vec!["alpha".to_owned()],
                 value: "rust".to_owned(),
                 add: false,
             })
@@ -1890,6 +1911,73 @@ mod tests {
         ]);
         picker.handle_mouse(click(6));
         assert_eq!(picker.health_selected(), 1);
+    }
+
+    #[test]
+    fn batch_alias_and_tag_prompts_target_marked_rows() {
+        let mut picker = fixture(&["alpha", "beta", "gamma"]);
+        picker.handle_key(key(KeyCode::Tab));
+        picker.handle_key(key(KeyCode::Char('m')));
+        picker.handle_key(key(KeyCode::Char('j')));
+        picker.handle_key(key(KeyCode::Char('m')));
+
+        run_palette(&mut picker, "add a tag");
+        type_text(&mut picker, "rust");
+        assert_eq!(
+            picker.handle_key(key(KeyCode::Enter)),
+            Outcome::Run(RunAction::Term {
+                kind: TermKind::Tag,
+                ids: vec!["alpha".to_owned(), "beta".to_owned()],
+                value: "rust".to_owned(),
+                add: true,
+            })
+        );
+
+        picker.set_mode(Mode::Nav);
+        picker.set_query("gam".into());
+        run_palette(&mut picker, "add an alias");
+        type_text(&mut picker, "g");
+        assert_eq!(
+            picker.handle_key(key(KeyCode::Enter)),
+            Outcome::Run(RunAction::Term {
+                kind: TermKind::Alias,
+                ids: vec!["alpha".to_owned(), "beta".to_owned()],
+                value: "g".to_owned(),
+                add: true,
+            }),
+            "marked rows apply even when hidden by the query"
+        );
+    }
+
+    #[test]
+    fn mouse_ignored_during_confirm_help_and_prompt() {
+        let mut picker = fixture(&["alpha", "beta", "gamma"]);
+        picker.set_list_geometry(Rect::new(0, 5, 40, 4), 0);
+
+        picker.handle_key(ctrl(KeyCode::Char('x')));
+        assert!(picker.confirm().is_some());
+        picker.handle_mouse(click(7));
+        assert_eq!(picker.selected(), 0);
+        picker.handle_key(key(KeyCode::Char('n')));
+
+        picker.handle_key(key(KeyCode::Tab));
+        picker.handle_key(key(KeyCode::Char('?')));
+        picker.handle_mouse(click(7));
+        assert_eq!(picker.selected(), 0);
+        picker.handle_key(key(KeyCode::Esc));
+
+        picker.enter_add_with(Some("/x".into()));
+        picker.handle_mouse(click(7));
+        assert_eq!(picker.selected(), 0);
+    }
+
+    #[test]
+    fn palette_ignores_alt_char() {
+        let mut picker = fixture(&["alpha"]);
+        picker.handle_key(key(KeyCode::Tab));
+        picker.handle_key(key(KeyCode::Char(':')));
+        picker.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+        assert!(picker.palette().query.is_empty());
     }
 
     fn mouse(kind: MouseEventKind) -> MouseEvent {

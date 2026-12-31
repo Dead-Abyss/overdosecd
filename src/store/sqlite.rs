@@ -123,12 +123,23 @@ impl SqliteStore {
         &self.path
     }
 
+    /// Refuses a symbolic link on the database itself or any of its SQLite
+    /// sidecars (`-wal`, `-shm`, `-journal`), which SQLite opens directly
+    /// without `O_NOFOLLOW`.
+    fn refuse_db_symlinks(&self) -> Result<()> {
+        crate::paths::refuse_symlink(&self.path, "SQLite database")?;
+        for (sidecar, kind) in crate::paths::sqlite_sidecars(&self.path) {
+            crate::paths::refuse_symlink(&sidecar, kind)?;
+        }
+        Ok(())
+    }
+
     /// Reads the project set without creating the schema or taking the write
     /// lock; tests use this to pin that a read-only open reports an old
     /// schema instead of migrating it.
     #[cfg(test)]
     pub fn load_readonly(&self) -> Result<Vec<Project>> {
-        crate::paths::refuse_symlink(&self.path, "SQLite database")?;
+        self.refuse_db_symlinks()?;
         if !self.path.exists() {
             return Ok(Vec::new());
         }
@@ -211,6 +222,9 @@ impl SqliteStore {
             )
             .map_err(|err| self.map_rusqlite(err))?;
 
+        let refs: Vec<&Project> = projects.iter().collect();
+        self.park_colliding_paths(&transaction, &refs)?;
+
         {
             let mut upsert = transaction
                 .prepare(UPSERT_PROJECT)
@@ -236,7 +250,7 @@ impl SqliteStore {
         if let Some(parent) = self.path.parent() {
             crate::paths::ensure_dir(parent)?;
         }
-        crate::paths::refuse_symlink(&self.path, "SQLite database")?;
+        self.refuse_db_symlinks()?;
         create_private_file(&self.path)?;
 
         let mut conn = Connection::open(&self.path).map_err(|err| self.map_rusqlite(err))?;
@@ -299,6 +313,9 @@ impl SqliteStore {
     /// it was. Only a writable open calls this; `load_readonly` reports an old
     /// version instead of migrating.
     fn migrate_schema(&self, conn: &mut Connection, from: u32) -> Result<()> {
+        if !matches!(from, 1 | 2) {
+            return Err(self.storage_err(format!("unsupported schema version {from}")));
+        }
         // `VACUUM INTO` writes a consistent copy, WAL content included.
         let backup = self.consistent_copy(conn, from)?;
         // The copy holds every indexed path; keep it as private as the
@@ -324,46 +341,41 @@ impl SqliteStore {
             }
         }
 
-        match from {
-            1 | 2 => {
-                // The write lock serializes concurrent first opens (the `ocd`
-                // wrapper and the cd hook can race after an upgrade); the
-                // version is re-read under it, so the loser of the race skips
-                // the ALTERs instead of failing on a duplicate column. Its
-                // backup above may then hold the already-migrated database —
-                // redundant, never wrong.
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(|err| self.map_rusqlite(err))?;
-                let current = self.read_schema_version(&tx)?;
-                if current == 1 {
-                    // v0.1.0's schema, without the column.
-                    tx.execute_batch("ALTER TABLE projects ADD COLUMN kind TEXT;")
-                        .map_err(|err| self.map_rusqlite(err))?;
-                }
-                if current <= 2 {
-                    // v0.2.0's schema, without the notes table or the profile
-                    // and note columns. `SCHEMA` is all `IF NOT EXISTS`, so
-                    // running it here only adds the notes table.
-                    tx.execute_batch(
-                        "ALTER TABLE projects ADD COLUMN env TEXT;\n\
-                         ALTER TABLE projects ADD COLUMN enter_cmd TEXT;",
-                    )
-                    .map_err(|err| self.map_rusqlite(err))?;
-                    tx.execute_batch(SCHEMA)
-                        .map_err(|err| self.map_rusqlite(err))?;
-                }
-                if current < CURRENT_VERSION {
-                    tx.execute_batch(&format!(
-                        "UPDATE meta SET value = '{CURRENT_VERSION}' \
-                         WHERE key = 'schema_version';"
-                    ))
-                    .map_err(|err| self.map_rusqlite(err))?;
-                }
-                tx.commit().map_err(|err| self.map_rusqlite(err))
-            }
-            other => Err(self.storage_err(format!("unsupported schema version {other}"))),
+        // The write lock serializes concurrent first opens (the `ocd`
+        // wrapper and the cd hook can race after an upgrade); the
+        // version is re-read under it, so the loser of the race skips
+        // the ALTERs instead of failing on a duplicate column. Its
+        // backup above may then hold the already-migrated database —
+        // redundant, never wrong.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| self.map_rusqlite(err))?;
+        let current = self.read_schema_version(&tx)?;
+        if current == 1 {
+            // v0.1.0's schema, without the column.
+            tx.execute_batch("ALTER TABLE projects ADD COLUMN kind TEXT;")
+                .map_err(|err| self.map_rusqlite(err))?;
         }
+        if current <= 2 {
+            // v0.2.0's schema, without the notes table or the profile
+            // and note columns. `SCHEMA` is all `IF NOT EXISTS`, so
+            // running it here only adds the notes table.
+            tx.execute_batch(
+                "ALTER TABLE projects ADD COLUMN env TEXT;\n\
+                 ALTER TABLE projects ADD COLUMN enter_cmd TEXT;",
+            )
+            .map_err(|err| self.map_rusqlite(err))?;
+            tx.execute_batch(SCHEMA)
+                .map_err(|err| self.map_rusqlite(err))?;
+        }
+        if current < CURRENT_VERSION {
+            tx.execute_batch(&format!(
+                "UPDATE meta SET value = '{CURRENT_VERSION}' \
+                 WHERE key = 'schema_version';"
+            ))
+            .map_err(|err| self.map_rusqlite(err))?;
+        }
+        tx.commit().map_err(|err| self.map_rusqlite(err))
     }
 
     /// `VACUUM INTO` a fresh sibling copy of the database.
@@ -389,7 +401,7 @@ impl SqliteStore {
                 "{name}.v{from}-{stamp}-{pid}{numbered}",
                 pid = std::process::id()
             ));
-            if backup.exists() {
+            if fs::symlink_metadata(&backup).is_ok() {
                 // A leftover from a recycled pid, or a crashed earlier run.
                 continue;
             }
@@ -483,6 +495,62 @@ impl SqliteStore {
         Ok(projects)
     }
 
+    /// Parks any surviving row whose current path is claimed as the new path
+    /// of another row in `targets`, avoiding transient `UNIQUE(projects.path)`
+    /// failures on swaps (`a <-> b`) and chains (`a -> b -> c`).
+    ///
+    /// Sentinel paths carry a leading NUL (illegal in Unix paths) plus the
+    /// row's primary-key `id`, so they are unique and cannot collide with real
+    /// entries.
+    fn park_colliding_paths(&self, conn: &Connection, targets: &[&Project]) -> Result<()> {
+        if targets.len() < 2 {
+            return Ok(());
+        }
+        let has_rows: i64 = conn
+            .query_row("SELECT EXISTS (SELECT 1 FROM projects)", [], |row| {
+                row.get(0)
+            })
+            .map_err(|err| self.map_rusqlite(err))?;
+        if has_rows == 0 {
+            return Ok(());
+        }
+
+        let upsert_ids: HashSet<&str> = targets.iter().map(|project| project.id.as_str()).collect();
+        let mut find_holder = conn
+            .prepare("SELECT id FROM projects WHERE path = ?1")
+            .map_err(|err| self.map_rusqlite(err))?;
+        let mut to_park: HashSet<String> = HashSet::new();
+        for project in targets {
+            let path = project
+                .path
+                .to_str()
+                .ok_or_else(|| Error::NonUtf8Path(project.path.clone()))?;
+            let holder: Option<String> = find_holder
+                .query_row([path], |row| row.get(0))
+                .optional()
+                .map_err(|err| self.map_rusqlite(err))?;
+            if let Some(holder) = holder
+                && holder != project.id
+                && upsert_ids.contains(holder.as_str())
+            {
+                to_park.insert(holder);
+            }
+        }
+        drop(find_holder);
+
+        if !to_park.is_empty() {
+            let mut park = conn
+                .prepare("UPDATE projects SET path = ?1 WHERE id = ?2")
+                .map_err(|err| self.map_rusqlite(err))?;
+            for holder in &to_park {
+                let sentinel = format!("\0reloc-{holder}");
+                park.execute(rusqlite::params![&sentinel, holder])
+                    .map_err(|err| self.map_rusqlite(err))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Writes the difference between the fingerprint baseline and `after`.
     /// Unchanged rows are left alone, and removed rows cascade their `usage`
     /// entries away.
@@ -499,12 +567,8 @@ impl SqliteStore {
                 .map_err(|err| self.map_rusqlite(err))?;
         }
 
-        // One statement serves both cases: `ON CONFLICT` rewrites a row that
-        // is already there and inserts one that is not.
-        let mut upsert = conn
-            .prepare(UPSERT_PROJECT)
-            .map_err(|err| self.map_rusqlite(err))?;
-
+        let mut to_upsert: Vec<&Project> = Vec::new();
+        let mut to_write_notes: Vec<&Project> = Vec::new();
         for project in after {
             let state = RowState {
                 row: project_fingerprint(project),
@@ -516,17 +580,33 @@ impl SqliteStore {
                     // A note-only edit skips the row UPSERT (and its unique
                     // index rewrite); a row-only edit skips the note table.
                     if previous.row != state.row {
-                        self.execute_project(&mut upsert, project)?;
+                        to_upsert.push(project);
                     }
                     if previous.notes != state.notes {
-                        write_notes(conn, project).map_err(|err| self.map_rusqlite(err))?;
+                        to_write_notes.push(project);
                     }
                 }
                 None => {
-                    self.execute_project(&mut upsert, project)?;
-                    write_notes(conn, project).map_err(|err| self.map_rusqlite(err))?;
+                    to_upsert.push(project);
+                    to_write_notes.push(project);
                 }
             }
+        }
+
+        self.park_colliding_paths(conn, &to_upsert)?;
+
+        // One statement serves both cases: `ON CONFLICT` rewrites a row that
+        // is already there and inserts one that is not.
+        if !to_upsert.is_empty() {
+            let mut upsert = conn
+                .prepare(UPSERT_PROJECT)
+                .map_err(|err| self.map_rusqlite(err))?;
+            for project in to_upsert {
+                self.execute_project(&mut upsert, project)?;
+            }
+        }
+        for project in to_write_notes {
+            write_notes(conn, project).map_err(|err| self.map_rusqlite(err))?;
         }
         Ok(())
     }
@@ -550,7 +630,7 @@ impl SqliteStore {
 
 impl SqliteStore {
     pub fn load(&self) -> Result<Vec<Project>> {
-        crate::paths::refuse_symlink(&self.path, "SQLite database")?;
+        self.refuse_db_symlinks()?;
         // A missing database is an empty index; reads must not create files.
         if !self.path.exists() {
             return Ok(Vec::new());
@@ -565,7 +645,7 @@ impl SqliteStore {
 
     /// Whether the index holds no projects, without decoding the whole table.
     pub fn is_empty(&self) -> Result<bool> {
-        crate::paths::refuse_symlink(&self.path, "SQLite database")?;
+        self.refuse_db_symlinks()?;
         if !self.path.exists() {
             return Ok(true);
         }
@@ -621,6 +701,7 @@ impl SqliteStore {
     }
 
     pub fn recent_uses(&self, id: &str, limit: usize) -> Result<Vec<DateTime<Utc>>> {
+        self.refuse_db_symlinks()?;
         if !self.path.exists() {
             return Ok(Vec::new());
         }
@@ -646,6 +727,7 @@ impl SqliteStore {
     }
 
     pub fn schema_version(&self) -> Result<Option<u32>> {
+        self.refuse_db_symlinks()?;
         if !self.path.exists() {
             return Ok(None);
         }
@@ -657,7 +739,7 @@ impl SqliteStore {
     /// query-only path (`goto`, `complete`, `list`) that never reads them and
     /// should not pay for their decodes.
     pub fn load_lean(&self) -> Result<Vec<Project>> {
-        crate::paths::refuse_symlink(&self.path, "SQLite database")?;
+        self.refuse_db_symlinks()?;
         if !self.path.exists() {
             return Ok(Vec::new());
         }
@@ -665,11 +747,27 @@ impl SqliteStore {
         self.load_projects_lean(&conn)
     }
 
+    /// The project id for the exact canonical `path`, via the UNIQUE index.
+    /// Used by the `cd` hook so it does not load the entire index on every
+    /// `cd`.
+    pub fn id_for_path(&self, path: &str) -> Result<Option<String>> {
+        self.refuse_db_symlinks()?;
+        if !self.path.exists() {
+            return Ok(None);
+        }
+        let conn = self.open()?;
+        conn.query_row("SELECT id FROM projects WHERE path = ?1", [path], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(|err| self.map_rusqlite(err))
+    }
+
     /// The entry profile for the project at `path`, if any: one indexed
     /// lookup, the cost `enter` pays on every wrapper jump. A missing
     /// database or an unknown path is `None`.
     pub fn profile_for_path(&self, path: &str) -> Result<Option<ProjectProfile>> {
-        crate::paths::refuse_symlink(&self.path, "SQLite database")?;
+        self.refuse_db_symlinks()?;
         if !self.path.exists() {
             return Ok(None);
         }
@@ -1546,5 +1644,140 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM usage", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, USAGE_KEEP as i64, "the oldest rows are pruned");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_db_symlink_and_sidecar_symlinks_are_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store(&dir);
+        let missing = dir.path().join("nope.db");
+        std::os::unix::fs::symlink(&missing, store.path()).expect("dangling db symlink");
+
+        for err in [
+            store.load().unwrap_err(),
+            store.load_lean().unwrap_err(),
+            store.is_empty().unwrap_err(),
+            store.profile_for_path("/tmp/a").unwrap_err(),
+            store.id_for_path("/tmp/a").unwrap_err(),
+            store.recent_uses("a", 5).unwrap_err(),
+            store.schema_version().unwrap_err(),
+            store.load_readonly().unwrap_err(),
+        ] {
+            assert!(matches!(err, Error::SymlinkedPath { .. }), "{err:?}");
+        }
+
+        // Real DB + symlinked sidecar for each of -wal, -shm, -journal.
+        let dir2 = tempfile::tempdir().expect("tempdir");
+        let store2 = self::store(&dir2);
+        store2.save(&[project("alpha")]).unwrap();
+        let real_sidecar = dir2.path().join("real-sidecar");
+        fs::write(&real_sidecar, b"").unwrap();
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = store2.path().as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let sidecar = PathBuf::from(sidecar);
+            let _ = fs::remove_file(&sidecar);
+            std::os::unix::fs::symlink(&real_sidecar, &sidecar).expect("symlink sidecar");
+            let err = store2.load().unwrap_err();
+            assert!(
+                matches!(err, Error::SymlinkedPath { .. }),
+                "sidecar {suffix}: {err:?}"
+            );
+            fs::remove_file(&sidecar).unwrap();
+        }
+    }
+
+    #[test]
+    fn path_swaps_and_chains_succeed_in_update_and_save() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store(&dir);
+        let mut a = project("a");
+        a.path = PathBuf::from("/tmp/p1");
+        let mut b = project("b");
+        b.path = PathBuf::from("/tmp/p2");
+        store.save(&[a.clone(), b.clone()]).unwrap();
+
+        // Swap in update.
+        store
+            .update(|projects| {
+                projects[0].path = PathBuf::from("/tmp/p2");
+                projects[1].path = PathBuf::from("/tmp/p1");
+                Ok(())
+            })
+            .expect("swap succeeds in update");
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded[0].path, PathBuf::from("/tmp/p2"));
+        assert_eq!(loaded[1].path, PathBuf::from("/tmp/p1"));
+
+        // Chain in save: a -> /tmp/p3, b -> /tmp/p2.
+        a.path = PathBuf::from("/tmp/p3");
+        b.path = PathBuf::from("/tmp/p2");
+        store
+            .save(&[a.clone(), b.clone()])
+            .expect("chain succeeds in save");
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded[0].path, PathBuf::from("/tmp/p3"));
+        assert_eq!(loaded[1].path, PathBuf::from("/tmp/p2"));
+
+        // True duplicates still fail cleanly.
+        let err = store
+            .update(|projects| {
+                projects[0].path = PathBuf::from("/tmp/p2");
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("UNIQUE"), "{err}");
+    }
+
+    #[test]
+    fn id_for_path_uses_the_unique_index() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store(&dir);
+        assert_eq!(store.id_for_path("/tmp/alpha").unwrap(), None);
+        store.save(&[project("alpha")]).unwrap();
+        assert_eq!(
+            store.id_for_path("/tmp/alpha").unwrap().as_deref(),
+            Some("alpha")
+        );
+        assert_eq!(store.id_for_path("/tmp/missing").unwrap(), None);
+
+        let conn = Connection::open(store.path()).unwrap();
+        let mut statement = conn
+            .prepare("EXPLAIN QUERY PLAN SELECT id FROM projects WHERE path = ?1")
+            .unwrap();
+        let plans: Vec<String> = statement
+            .query_map(["x"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert!(
+            plans.iter().any(|plan| plan.contains("INDEX")),
+            "expected an index search, got: {plans:?}"
+        );
+    }
+
+    #[test]
+    fn unsupported_schema_version_zero_creates_no_backup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store(&dir);
+        store.save(&[project("alpha")]).unwrap();
+        let conn = Connection::open(store.path()).unwrap();
+        conn.execute(
+            "UPDATE meta SET value = '0' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let err = store.load().unwrap_err();
+        assert!(err.to_string().contains("unsupported schema version 0"));
+        assert!(
+            !fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().contains(".v0-")),
+            "no .v0- backup may be created for an unsupported version"
+        );
     }
 }

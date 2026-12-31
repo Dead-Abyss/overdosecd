@@ -423,7 +423,7 @@ pub struct ScanArgs {
     pub dry_run: bool,
 
     /// Override `[discovery] max_depth` for this run
-    #[arg(long, value_name = "N")]
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..))]
     pub max_depth: Option<u16>,
 }
 
@@ -458,5 +458,11 @@ mod tests {
                 "`{bad}` must be refused by --min-score"
             );
         }
+    }
+
+    #[test]
+    fn scan_max_depth_rejects_zero() {
+        assert!(Cli::try_parse_from(["overdosecd", "scan", "--home", "--max-depth", "0"]).is_err());
+        assert!(Cli::try_parse_from(["overdosecd", "scan", "--home", "--max-depth", "1"]).is_ok());
     }
 }

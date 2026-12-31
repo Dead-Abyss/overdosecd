@@ -1,7 +1,12 @@
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{Error, Result};
+
+/// Per-process monotonic counter so concurrent in-process `write_private`
+/// calls never share a temp filename.
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Environment override for the data directory, used by tests and power users.
 const ENV_DATA_DIR: &str = "OVERDOSECD_DATA_DIR";
@@ -76,7 +81,7 @@ pub fn sibling_backup(path: &Path, tag: &str) -> PathBuf {
         .unwrap_or_default();
     let mut candidate = path.with_file_name(format!("{name}.{tag}-{stamp}"));
     let mut suffix = 1;
-    while candidate.exists() {
+    while std::fs::symlink_metadata(&candidate).is_ok() {
         candidate = path.with_file_name(format!("{name}.{tag}-{stamp}-{suffix}"));
         suffix += 1;
     }
@@ -127,6 +132,48 @@ pub(crate) fn open_follow_io(path: &Path, cap: u64) -> io::Result<Option<std::fs
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > cap {
         return Ok(None);
+    }
+    Ok(Some(file))
+}
+
+/// The SQLite sidecar paths beside `db_path`, paired with human labels.
+pub(crate) fn sqlite_sidecars(db_path: &Path) -> [(PathBuf, &'static str); 3] {
+    let sidecar = |suffix: &str| {
+        let mut name = db_path.as_os_str().to_os_string();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    [
+        (sidecar("-wal"), "SQLite WAL file"),
+        (sidecar("-shm"), "SQLite shared-memory file"),
+        (sidecar("-journal"), "SQLite journal file"),
+    ]
+}
+
+/// Opens (or creates privately with mode `0600`) a lock file, refusing
+/// symlinks (`O_NOFOLLOW`) and special files (`O_NONBLOCK` + `is_file()`).
+///
+/// On Linux, `O_WRONLY | O_NONBLOCK` on a readerless FIFO fails immediately
+/// with `ENXIO` instead of hanging; with a reader, `metadata.is_file()`
+/// returns `false` -> `Ok(None)`. A symlink fails with `ELOOP`.
+pub(crate) fn open_lock_file(path: &Path) -> io::Result<Option<std::fs::File>> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    // Tighten pre-existing lock files left with wider permissions by older
+    // releases (OpenOptions::mode only applies on creation).
+    if metadata.permissions().mode() & 0o777 != 0o600 {
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
     }
     Ok(Some(file))
 }
@@ -185,7 +232,11 @@ pub(crate) fn write_private(path: &Path, body: &[u8]) -> Result<()> {
         .file_name()
         .map(|name| name.to_os_string())
         .unwrap_or_default();
-    name.push(format!(".tmp-{}", std::process::id()));
+    name.push(format!(
+        ".tmp-{}-{}",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
     let tmp = path.with_file_name(name);
     match std::fs::remove_file(&tmp) {
         Ok(()) => {}
@@ -201,11 +252,16 @@ pub(crate) fn write_private(path: &Path, body: &[u8]) -> Result<()> {
         options.mode(0o600);
     }
     let mut file = options.open(&tmp)?;
-    file.write_all(body)?;
-    file.sync_all()?;
-    drop(file);
-
-    std::fs::rename(&tmp, path)?;
+    let write_and_rename = (|| -> io::Result<()> {
+        file.write_all(body)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(err) = write_and_rename {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
 
     // fsync the parent so the rename itself survives a crash, not just the
     // file contents; best effort, since the sync can fail on some filesystems.
@@ -457,5 +513,86 @@ mod tests {
 
         ensure_dir(&data).expect("existing directories are accepted");
         assert_eq!(mode(&data), 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_lock_file_is_private_and_refuses_links_and_fifos() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lock = dir.path().join("test.lock");
+        let file = open_lock_file(&lock)
+            .expect("open")
+            .expect("regular lock file");
+        let mode = file.metadata().expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "lock file is private");
+        drop(file);
+
+        // Pre-existing wide mode (e.g. from an older release) is tightened.
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        let file = open_lock_file(&lock)
+            .expect("reopen")
+            .expect("regular lock file");
+        let mode = file.metadata().expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "existing wide lock file is tightened");
+        drop(file);
+
+        // Symlink is refused with ELOOP.
+        let target = dir.path().join("real");
+        std::fs::write(&target, b"").expect("target");
+        let link = dir.path().join("link.lock");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        let err = open_lock_file(&link).expect_err("symlink refused");
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+
+        // FIFO never blocks: either ENXIO (no reader) or Ok(None) (not regular).
+        let fifo = dir.path().join("fifo.lock");
+        make_fifo(&fifo);
+        match open_lock_file(&fifo) {
+            Ok(None) => {}
+            Err(err) if err.raw_os_error() == Some(libc::ENXIO) => {}
+            other => panic!("expected FIFO refusal without blocking, got {other:?}"),
+        }
+
+        // Directory is refused (EISDIR or Ok(None)).
+        let subdir = dir.path().join("dir.lock");
+        std::fs::create_dir(&subdir).expect("mkdir");
+        match open_lock_file(&subdir) {
+            Ok(None) => {}
+            Err(err) if err.raw_os_error() == Some(libc::EISDIR) => {}
+            other => panic!("expected directory refusal, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sibling_backup_skips_dangling_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().join("projects.json");
+        let first = sibling_backup(&base, "corrupt");
+        std::os::unix::fs::symlink(dir.path().join("missing-target"), &first).expect("dangling");
+        let second = sibling_backup(&base, "corrupt");
+        assert_ne!(first, second, "dangling symlink must not be clobbered");
+    }
+
+    #[test]
+    fn write_private_cleans_up_temp_file_on_rename_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("occupied-dir");
+        std::fs::create_dir(&target).expect("mkdir");
+        std::fs::write(target.join("keep"), b"x").expect("seed");
+
+        assert!(write_private(&target, b"body").is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read_dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp litter left behind: {leftovers:?}"
+        );
     }
 }

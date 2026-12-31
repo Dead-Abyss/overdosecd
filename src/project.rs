@@ -344,22 +344,14 @@ pub fn insert(
     for tag in &tags {
         push_unique(&mut normalized_tags, tag);
     }
-    let project = Project {
-        id: new_id(projects),
+    let project = build_project(
+        new_id(projects),
         name,
-        path: path.clone(),
-        aliases: normalized_aliases,
-        tags: normalized_tags,
-        created_at: Utc::now(),
-        last_used_at: None,
-        use_count: 0,
-        pinned: false,
-        git: meta.0,
-        kind: meta.1,
-        env: BTreeMap::new(),
-        enter_cmd: None,
-        notes: Vec::new(),
-    };
+        path.clone(),
+        normalized_aliases,
+        normalized_tags,
+        meta,
+    );
     let name = project.name.clone();
     projects.push(project);
     Ok(format!(
@@ -369,11 +361,50 @@ pub fn insert(
     ))
 }
 
+/// Shared constructor for new projects (used by [`insert`] and `import::apply`
+/// so defaults and field shape live in one place).
+pub(crate) fn build_project(
+    id: String,
+    name: String,
+    path: PathBuf,
+    aliases: Vec<String>,
+    tags: Vec<String>,
+    meta: (Option<GitInfo>, Kind),
+) -> Project {
+    Project {
+        id,
+        name,
+        path,
+        aliases,
+        tags,
+        created_at: Utc::now(),
+        last_used_at: None,
+        use_count: 0,
+        pinned: false,
+        git: meta.0,
+        kind: meta.1,
+        env: BTreeMap::new(),
+        enter_cmd: None,
+        notes: Vec::new(),
+    }
+}
+
 /// Generates a short random id that does not collide with `existing`.
 fn new_id(existing: &[Project]) -> String {
     loop {
         let id = random_id();
         if !existing.iter().any(|project| project.id == id) {
+            return id;
+        }
+    }
+}
+
+/// Generates a short random id not present in `taken` (O(1) expected time for
+/// bulk imports under the store lock).
+pub(crate) fn new_id_avoiding(taken: &std::collections::HashSet<String>) -> String {
+    loop {
+        let id = random_id();
+        if !taken.contains(&id) {
             return id;
         }
     }
@@ -499,34 +530,60 @@ pub fn sanitize_value(what: &'static str, value: &str) -> Result<String> {
     Ok(value)
 }
 
-/// Adds or removes one alias/tag on `project`, returning the message both the
-/// CLI and the picker print. The project name is escaped here: the CLI prints
-/// the message as-is, and the picker's renderer leaves already-escaped text
-/// alone.
-pub fn set_term(project: &mut Project, kind: TermKind, value: &str, add: bool) -> Result<String> {
-    let name = crate::sanitize::text(&project.name);
+/// Outcome of applying an alias/tag add or remove to one project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TermChange {
+    Changed,
+    AlreadySet,
+    NotSet,
+}
+
+/// Applies one alias/tag mutation to `project` without formatting a message.
+pub(crate) fn apply_term(
+    project: &mut Project,
+    kind: TermKind,
+    value: &str,
+    add: bool,
+) -> TermChange {
     if add {
         if kind
             .values(project)
             .iter()
             .any(|existing| existing.eq_ignore_ascii_case(value))
         {
-            return Ok(format!(
-                "{} `{value}` is already set on `{name}`",
-                kind.label()
-            ));
+            TermChange::AlreadySet
+        } else {
+            kind.values_mut(project).push(value.to_owned());
+            TermChange::Changed
         }
-        kind.values_mut(project).push(value.to_owned());
-        Ok(format!("added {} `{value}` to `{name}`", kind.label()))
+    } else if remove_unique(kind.values_mut(project), value) {
+        TermChange::Changed
     } else {
-        if !remove_unique(kind.values_mut(project), value) {
-            return Err(Error::TermNotSet {
-                kind: kind.label(),
-                value: value.to_owned(),
-                project: project.name.clone(),
-            });
+        TermChange::NotSet
+    }
+}
+
+/// Adds or removes one alias/tag on `project`, returning the message both the
+/// CLI and the picker print. The project name is escaped here: the CLI prints
+/// the message as-is, and the picker's renderer leaves already-escaped text
+/// alone.
+pub fn set_term(project: &mut Project, kind: TermKind, value: &str, add: bool) -> Result<String> {
+    let name = crate::sanitize::text(&project.name);
+    match (add, apply_term(project, kind, value, add)) {
+        (true, TermChange::AlreadySet) => Ok(format!(
+            "{} `{value}` is already set on `{name}`",
+            kind.label()
+        )),
+        (true, TermChange::Changed) => Ok(format!("added {} `{value}` to `{name}`", kind.label())),
+        (false, TermChange::NotSet) => Err(Error::TermNotSet {
+            kind: kind.label(),
+            value: value.to_owned(),
+            project: project.name.clone(),
+        }),
+        (false, TermChange::Changed) => {
+            Ok(format!("removed {} `{value}` from `{name}`", kind.label()))
         }
-        Ok(format!("removed {} `{value}` from `{name}`", kind.label()))
+        (true, TermChange::NotSet) | (false, TermChange::AlreadySet) => unreachable!(),
     }
 }
 

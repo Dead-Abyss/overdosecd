@@ -156,8 +156,11 @@ pub fn worktrees_in(admin: &Path) -> Vec<Worktree> {
         if back_link.as_deref() != Some(recorded.as_path()) {
             continue;
         }
+        let Ok(canonical) = path.canonicalize() else {
+            continue;
+        };
         worktrees.push(Worktree {
-            path: path.to_path_buf(),
+            path: canonical,
             branch: current_branch_in(&dir),
         });
         if worktrees.len() == MAX_WORKTREES {
@@ -480,6 +483,7 @@ fn gitdir_matches(
 }
 
 fn prepare_pattern(pattern: &str, base: &Path, home: Option<&Path>) -> Option<String> {
+    let trailing_slash = pattern.ends_with('/');
     let mut pattern = pattern.to_owned();
     if let Some(rest) = pattern.strip_prefix("~/") {
         pattern = home?.join(rest).to_string_lossy().into_owned();
@@ -487,6 +491,9 @@ fn prepare_pattern(pattern: &str, base: &Path, home: Option<&Path>) -> Option<St
         pattern = base.join(rest).to_string_lossy().into_owned();
     } else if !pattern.starts_with('/') {
         pattern = format!("**/{pattern}");
+    }
+    if trailing_slash && !pattern.ends_with('/') {
+        pattern.push('/');
     }
     // git: a trailing slash means "and everything below", base included.
     if pattern.ends_with('/') {
@@ -1543,5 +1550,41 @@ mod tests {
             "n".repeat(MAX_REMOTE_NAME + 1)
         );
         assert_eq!(parse_remote(&name), None);
+    }
+
+    #[test]
+    fn prepare_pattern_preserves_trailing_slash_on_root_prefixes() {
+        assert_eq!(
+            prepare_pattern("~/", Path::new("/base"), Some(Path::new("/home/u"))),
+            Some("/home/u/**".to_owned())
+        );
+        assert_eq!(
+            prepare_pattern("./", Path::new("/base"), None),
+            Some("/base/**".to_owned())
+        );
+    }
+
+    #[test]
+    fn worktrees_in_returns_canonical_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let main = dir.path().join("main");
+        let admin = main.join(".git/worktrees/sib");
+        let sib = dir.path().join("sib");
+        write(&main.join(".git/HEAD"), "ref: refs/heads/main\n");
+        write(&admin.join("commondir"), "../..\n");
+        write(&admin.join("HEAD"), "ref: refs/heads/feat\n");
+        // Relative path climbing out of `.git/worktrees/sib`.
+        write(&admin.join("gitdir"), "../../../../sib/.git\n");
+        write(&sib.join(".git"), &format!("gitdir: {}\n", admin.display()));
+
+        let worktrees = worktrees_in(&main.join(".git"));
+        assert_eq!(worktrees.len(), 1);
+        assert_eq!(worktrees[0].path, sib.canonicalize().expect("canonical"));
+        assert!(
+            !worktrees[0]
+                .path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        );
     }
 }

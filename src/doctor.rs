@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::paths;
-use crate::project::{self, GitInfo, Project};
+use crate::project::{self, GitInfo, Kind, Project};
 
 /// A problem found by [`inspect`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +41,15 @@ pub enum Issue {
 
     /// The home-discovery cache mode is wider than `0600`.
     CachePermissions { path: PathBuf, mode: u32 },
+
+    /// The `cd` hook visit store or its lock file mode is not `0600`.
+    VisitsPermissions { path: PathBuf, mode: u32 },
+
+    /// A stored project path is relative (violating the absolute-path invariant).
+    RelativePath { name: String, path: PathBuf },
+
+    /// A stored profile env key is not a valid shell identifier.
+    InvalidEnvKey { project: String, key: String },
 
     /// An indexed name, alias, tag, or path contains control characters a
     /// terminal would interpret (entries written before the guard existed).
@@ -85,7 +94,12 @@ pub fn inspect(data_dir: &Path, projects: &[Project]) -> Report {
     let mut issues = Vec::new();
 
     for project in projects {
-        if !project.path.exists() {
+        if !project.path.is_absolute() {
+            issues.push(Issue::RelativePath {
+                name: project.name.clone(),
+                path: project.path.clone(),
+            });
+        } else if !project.path.exists() {
             issues.push(Issue::StalePath {
                 id: project.id.clone(),
                 name: project.name.clone(),
@@ -137,6 +151,14 @@ pub fn inspect(data_dir: &Path, projects: &[Project]) -> Report {
                 report("git remote URL", url);
             }
         }
+        for key in project.env.keys() {
+            if !crate::sanitize::contains_dangerous(key) && !crate::enter::valid_env_name(key) {
+                issues.push(Issue::InvalidEnvKey {
+                    project: project.name.clone(),
+                    key: key.clone(),
+                });
+            }
+        }
     }
 
     let mut order: HashMap<String, usize> = HashMap::new();
@@ -162,17 +184,18 @@ pub fn inspect(data_dir: &Path, projects: &[Project]) -> Report {
 
     // A link where a store file belongs can point into a directory someone
     // else controls; every open refuses it, and this is where it is reported.
-    for path in [
+    let mut store_files = vec![
         json_path.clone(),
         db_path.clone(),
         crate::discovery::cache_path(data_dir),
         crate::hook::file_path(data_dir),
-    ] {
-        // The active index is refused by the store already and reported by
-        // `cmd_doctor`'s load arm; listing it here too would double it.
-        if path == index_path {
-            continue;
-        }
+        crate::hook::lock_path(data_dir),
+        crate::migrate::lock_path(data_dir),
+    ];
+    for (sidecar, _) in paths::sqlite_sidecars(&db_path) {
+        store_files.push(sidecar);
+    }
+    for path in store_files {
         if let Ok(metadata) = fs::symlink_metadata(&path)
             && metadata.file_type().is_symlink()
         {
@@ -183,7 +206,7 @@ pub fn inspect(data_dir: &Path, projects: &[Project]) -> Report {
     // A legacy file still on disk after the startup migration means the
     // migration refused (a populated database, a hostile link); it stays
     // untouched. A link is reported above instead.
-    if json_path.exists() && !json_path.is_symlink() {
+    if fs::symlink_metadata(&json_path).is_ok_and(|meta| !meta.file_type().is_symlink()) {
         issues.push(Issue::LegacyJson {
             path: json_path.clone(),
         });
@@ -210,12 +233,9 @@ pub fn inspect(data_dir: &Path, projects: &[Project]) -> Report {
         issues.extend(quarantined.into_iter().map(Issue::QuarantineFile));
     }
 
-    if !db_path.exists() {
-        for suffix in ["-wal", "-shm", "-journal"] {
-            let mut name = db_path.clone().into_os_string();
-            name.push(suffix);
-            let stray = PathBuf::from(name);
-            if stray.exists() {
+    if fs::symlink_metadata(&db_path).is_err() {
+        for (stray, _) in paths::sqlite_sidecars(&db_path) {
+            if fs::symlink_metadata(&stray).is_ok_and(|meta| !meta.file_type().is_symlink()) {
                 issues.push(Issue::StrayFile(stray));
             }
         }
@@ -230,11 +250,11 @@ pub fn inspect(data_dir: &Path, projects: &[Project]) -> Report {
         });
     }
     if let Ok(metadata) = fs::metadata(data_dir) {
-        if metadata.permissions().readonly() {
-            issues.push(Issue::DataDirNotWritable(data_dir.to_path_buf()));
-        }
         use std::os::unix::fs::PermissionsExt;
         let mode = metadata.permissions().mode() & 0o777;
+        if !dir_is_writable(data_dir, mode) {
+            issues.push(Issue::DataDirNotWritable(data_dir.to_path_buf()));
+        }
         if mode & 0o077 != 0 {
             issues.push(Issue::DataDirPermissions {
                 path: data_dir.to_path_buf(),
@@ -251,16 +271,48 @@ pub fn inspect(data_dir: &Path, projects: &[Project]) -> Report {
             mode,
         });
     }
+    for visits_path in [
+        crate::hook::file_path(data_dir),
+        crate::hook::lock_path(data_dir),
+    ] {
+        if let Some(mode) = owner_rw_mode(&visits_path)
+            && mode != 0o600
+        {
+            issues.push(Issue::VisitsPermissions {
+                path: visits_path,
+                mode,
+            });
+        }
+    }
 
     Report { issues }
 }
 
-/// The `0600`-style permission bits of a file, when it can be read.
+/// The `0600`-style permission bits of a regular file (never following a
+/// symlink), when it can be read.
 fn owner_rw_mode(path: &Path) -> Option<u32> {
     use std::os::unix::fs::PermissionsExt;
-    fs::metadata(path)
+    fs::symlink_metadata(path)
         .ok()
+        .filter(|metadata| metadata.is_file())
         .map(|metadata| metadata.permissions().mode() & 0o777)
+}
+
+/// Whether `data_dir` is writable by the owner (checks owner write bit so
+/// modes like `0o575` are caught even when group/other have write, plus
+/// `access(W_OK)` for read-only mounts).
+fn dir_is_writable(path: &Path, mode: u32) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    if mode & 0o200 == 0 {
+        return false;
+    }
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated string.
+    unsafe { libc::access(c_path.as_ptr(), libc::W_OK) == 0 }
 }
 
 /// A change the user chose for a stale project.
@@ -270,12 +322,44 @@ pub enum Repair {
     Remove { id: String },
 }
 
+/// A repair whose filesystem metadata (git remote, project kind) has already
+/// been detected outside the store lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreparedRepair {
+    Relocate {
+        id: String,
+        path: PathBuf,
+        git: Option<GitInfo>,
+        kind: Kind,
+    },
+    Remove {
+        id: String,
+    },
+}
+
+/// Detects git metadata and project kind for each repair *outside* the store
+/// lock, so [`apply_repairs`] performs no filesystem I/O under `BEGIN IMMEDIATE`.
+pub fn prepare_repairs(repairs: &[Repair]) -> Vec<PreparedRepair> {
+    repairs
+        .iter()
+        .map(|repair| match repair {
+            Repair::Relocate { id, path } => PreparedRepair::Relocate {
+                id: id.clone(),
+                path: path.clone(),
+                git: GitInfo::detect(path),
+                kind: project::kind_of(path),
+            },
+            Repair::Remove { id } => PreparedRepair::Remove { id: id.clone() },
+        })
+        .collect()
+}
+
 /// Walks the stale projects, asking what to do with each.
 ///
 /// Answers come from `input`; prompts and per-answer notes go to `output`, so
 /// callers decide which streams to use. No index lock is held here — the
-/// caller applies the returned repairs later, under the lock, with
-/// [`apply_repairs`].
+/// caller detects metadata with [`prepare_repairs`] and applies it under the
+/// lock with [`apply_repairs`].
 pub fn fix_session(
     projects: &[Project],
     home: Option<&Path>,
@@ -283,6 +367,7 @@ pub fn fix_session(
     output: &mut impl Write,
 ) -> Result<Vec<Repair>> {
     let mut repairs = Vec::new();
+    let mut claimed: HashSet<PathBuf> = HashSet::new();
 
     for project in projects.iter().filter(|project| !project.path.exists()) {
         writeln!(
@@ -314,8 +399,12 @@ pub fn fix_session(
                     break;
                 }
                 Answer::Path(raw) => match validate_target(projects, &project.id, &raw, home) {
+                    Ok(path) if claimed.contains(&path) => {
+                        writeln!(output, "  {}", Error::PathTaken(path))?;
+                    }
                     Ok(path) => {
                         writeln!(output, "  -> {}", crate::sanitize::path(&path))?;
+                        claimed.insert(path.clone());
                         repairs.push(Repair::Relocate {
                             id: project.id.clone(),
                             path,
@@ -331,23 +420,29 @@ pub fn fix_session(
     Ok(repairs)
 }
 
-/// Applies collected repairs in place, re-verifying every `id`.
+/// Applies collected repairs in place, re-verifying every `id` without doing
+/// filesystem I/O under the lock.
 ///
 /// Returns how many repairs were applied. Targets that vanished, or whose new
 /// path another process took meanwhile, are skipped rather than failing the
-/// batch. Relocated projects get their git metadata re-detected.
-pub fn apply_repairs(projects: &mut Vec<Project>, repairs: &[Repair]) -> usize {
+/// batch.
+pub fn apply_repairs(projects: &mut Vec<Project>, repairs: &[PreparedRepair]) -> usize {
     let mut applied = 0;
 
     for repair in repairs {
         match repair {
-            Repair::Remove { id } => {
+            PreparedRepair::Remove { id } => {
                 if let Some(index) = projects.iter().position(|project| project.id == *id) {
                     projects.remove(index);
                     applied += 1;
                 }
             }
-            Repair::Relocate { id, path } => {
+            PreparedRepair::Relocate {
+                id,
+                path,
+                git,
+                kind,
+            } => {
                 let taken = projects
                     .iter()
                     .any(|project| project.id != *id && project.path == *path);
@@ -356,7 +451,8 @@ pub fn apply_repairs(projects: &mut Vec<Project>, repairs: &[Repair]) -> usize {
                 }
                 if let Some(project) = projects.iter_mut().find(|project| project.id == *id) {
                     project.path = path.clone();
-                    project.git = GitInfo::detect(path);
+                    project.git = git.clone();
+                    project.kind = *kind;
                     applied += 1;
                 }
             }
@@ -772,7 +868,7 @@ mod tests {
                 id: "second".to_owned(),
             },
         ];
-        let applied = apply_repairs(&mut projects, &repairs);
+        let applied = apply_repairs(&mut projects, &prepare_repairs(&repairs));
 
         assert_eq!(applied, 1, "only the removal of `second` applies");
         assert_eq!(projects.len(), 2);
@@ -780,26 +876,156 @@ mod tests {
     }
 
     #[test]
-    fn apply_repairs_redetects_git_metadata() {
+    fn apply_repairs_redetects_git_metadata_and_kind() {
         let dir = private_dir();
         let old = dir.path().join("old");
         let new = dir.path().join("new");
         fs::create_dir_all(&old).expect("create old");
         fs::create_dir_all(&new).expect("create new");
         fs::create_dir_all(new.join(".git")).expect("create .git");
+        fs::write(new.join("Cargo.toml"), "[package]").expect("marker");
 
         let mut projects = vec![project("moving", &old)];
         let repairs = vec![Repair::Relocate {
             id: "moving".to_owned(),
             path: new.clone(),
         }];
-        let applied = apply_repairs(&mut projects, &repairs);
+        let applied = apply_repairs(&mut projects, &prepare_repairs(&repairs));
 
         assert_eq!(applied, 1);
         assert_eq!(projects[0].path, new);
         assert!(
             projects[0].git.is_some(),
             "the new location is a repository"
+        );
+        assert_eq!(
+            projects[0].kind,
+            Kind::Rust,
+            "the new location's kind is detected"
+        );
+    }
+
+    #[test]
+    fn fix_session_refuses_duplicate_targets_in_one_session() {
+        let dir = private_dir();
+        let shared = dir.path().join("shared");
+        let second = dir.path().join("second");
+        fs::create_dir_all(&shared).expect("create shared");
+        fs::create_dir_all(&second).expect("create second");
+        let projects = [
+            project("one", &dir.path().join("missing-one")),
+            project("two", &dir.path().join("missing-two")),
+        ];
+        let input_text = format!(
+            "{}\n{}\n{}\n",
+            shared.display(),
+            shared.display(),
+            second.display()
+        );
+        let mut input = Cursor::new(input_text);
+        let mut output = Vec::new();
+        let repairs = fix_session(&projects, None, &mut input, &mut output).expect("session");
+        assert_eq!(repairs.len(), 2);
+        let log = String::from_utf8(output).expect("utf-8");
+        assert!(log.contains("already uses this path"), "{log}");
+    }
+
+    #[test]
+    fn inspect_reports_relative_paths_and_invalid_env_keys() {
+        let dir = private_dir();
+        let ok = dir.path().join("ok");
+        fs::create_dir_all(&ok).unwrap();
+        let mut rel = project("rel", Path::new(".."));
+        rel.env.insert("BAD NAME".to_owned(), "1".to_owned());
+
+        let report = inspect(dir.path(), &[rel]);
+        assert!(
+            report.issues.contains(&Issue::RelativePath {
+                name: "rel".to_owned(),
+                path: PathBuf::from(".."),
+            }),
+            "{:?}",
+            report.issues
+        );
+        assert!(
+            report.issues.contains(&Issue::InvalidEnvKey {
+                project: "rel".to_owned(),
+                key: "BAD NAME".to_owned(),
+            }),
+            "{:?}",
+            report.issues
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_checks_visits_permissions_sidecar_symlinks_and_owner_write_bit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = private_dir();
+        let visits = crate::hook::file_path(dir.path());
+        let visits_lock = crate::hook::lock_path(dir.path());
+        fs::write(&visits, "{}").unwrap();
+        fs::write(&visits_lock, "").unwrap();
+        fs::set_permissions(&visits, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&visits_lock, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let target = dir.path().join("real");
+        fs::write(&target, "").unwrap();
+        let db = paths::sqlite_file(dir.path());
+        let mut wal = db.as_os_str().to_os_string();
+        wal.push("-wal");
+        let wal = PathBuf::from(wal);
+        std::os::unix::fs::symlink(&target, &wal).unwrap();
+        std::os::unix::fs::symlink(&target, &db).unwrap();
+
+        let report = inspect(dir.path(), &[]);
+        assert!(
+            report.issues.contains(&Issue::VisitsPermissions {
+                path: visits,
+                mode: 0o644,
+            }),
+            "{:?}",
+            report.issues
+        );
+        assert!(
+            report.issues.contains(&Issue::VisitsPermissions {
+                path: visits_lock,
+                mode: 0o644,
+            }),
+            "{:?}",
+            report.issues
+        );
+        assert!(
+            report.issues.contains(&Issue::SymlinkedFile(wal.clone())),
+            "{:?}",
+            report.issues
+        );
+        assert!(
+            !report.issues.contains(&Issue::StrayFile(wal)),
+            "symlinked sidecar must not double-report as stray: {:?}",
+            report.issues
+        );
+        assert!(
+            !report
+                .issues
+                .iter()
+                .any(|issue| matches!(issue, Issue::IndexPermissions { .. })),
+            "symlinked index must not double-report permissions: {:?}",
+            report.issues
+        );
+
+        // Mode 0o575 lacks owner write even though group has write.
+        let dir2 = private_dir();
+        let sub = dir2.path().join("ro");
+        fs::create_dir(&sub).unwrap();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o575)).unwrap();
+        let report2 = inspect(&sub, &[]);
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            report2.issues.contains(&Issue::DataDirNotWritable(sub)),
+            "{:?}",
+            report2.issues
         );
     }
 }

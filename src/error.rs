@@ -166,10 +166,10 @@ pub enum Error {
     #[error("{}", sanitize::text(.0))]
     Storage(String),
 
-    #[error(transparent)]
+    #[error("{}", sanitize::text(&.0.to_string()))]
     Io(#[from] std::io::Error),
 
-    #[error(transparent)]
+    #[error("{}", sanitize::text(&.0.to_string()))]
     Json(#[from] serde_json::Error),
 }
 
@@ -425,7 +425,35 @@ mod tests {
     }
 
     #[test]
+    fn io_and_json_errors_sanitize_display() {
+        use std::error::Error as _;
+
+        let io_err = Error::Io(std::io::Error::other("bad\u{1b}[31m\nline"));
+        let rendered = io_err.to_string();
+        assert_eq!(rendered.lines().count(), 1, "{rendered:?}");
+        assert!(
+            crate::sanitize::foreign_escape(&rendered).is_none(),
+            "{rendered:?}"
+        );
+        assert_eq!(io_err.exit_code(), 3);
+        assert!(io_err.source().is_some());
+
+        let json_raw =
+            serde_json::from_str::<serde_json::Value>("bad\u{1b}[31m").expect_err("invalid json");
+        let json_err = Error::Json(json_raw);
+        let rendered = json_err.to_string();
+        assert_eq!(rendered.lines().count(), 1, "{rendered:?}");
+        assert!(
+            crate::sanitize::foreign_escape(&rendered).is_none(),
+            "{rendered:?}"
+        );
+        assert_eq!(json_err.exit_code(), 3);
+        assert!(json_err.source().is_some());
+    }
+
+    #[test]
     fn candidates_render_one_line_each() {
+        colored::control::set_override(false);
         let candidates = Candidates(vec![
             Match::for_test("app-one", "/code/app-one", 2_000, Reason::NamePrefix),
             Match::for_test("app-two", "/code/app-two", 1_990, Reason::NamePrefix),

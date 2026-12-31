@@ -60,6 +60,11 @@ pub fn file_path(data_dir: &Path) -> PathBuf {
     data_dir.join("hook-visits.json")
 }
 
+/// Where the visit-counter lock file lives, next to the index.
+pub fn lock_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("hook-visits.lock")
+}
+
 /// Takes an exclusive, non-blocking lock on the visit-store read-modify-write.
 ///
 /// Two shells can `cd` at once; without a lock the later `save` overwrote the
@@ -71,15 +76,10 @@ pub fn file_path(data_dir: &Path) -> PathBuf {
 pub fn lock(data_dir: &Path) -> Option<std::fs::File> {
     use std::os::unix::io::AsRawFd;
 
-    let path = data_dir.join("hook-visits.lock");
+    let path = lock_path(data_dir);
     // The hook may run before any command created the data directory.
     crate::paths::ensure_dir(data_dir).ok()?;
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&path)
-        .ok()?;
+    let file = crate::paths::open_lock_file(&path).ok().flatten()?;
     for _ in 0..LOCK_ATTEMPTS {
         // SAFETY: `flock` only inspects the descriptor, which `file` keeps
         // open for the life of the returned handle.
@@ -346,5 +346,39 @@ mod tests {
             visits.record_visit(Path::new(&format!("/code/{index:04}")), base);
         }
         assert_eq!(visits.len(), MAX_ENTRIES);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_creates_private_file_and_refuses_symlinks_and_fifos() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let guard = lock(dir.path()).expect("lock acquired");
+        let mode = std::fs::symlink_metadata(lock_path(dir.path()))
+            .expect("stat")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "hook-visits.lock must be mode 0600");
+        drop(guard);
+
+        let dir2 = tempfile::tempdir().expect("tempdir");
+        let target = dir2.path().join("victim");
+        std::fs::write(&target, b"safe").unwrap();
+        std::os::unix::fs::symlink(&target, lock_path(dir2.path())).expect("symlink");
+        assert!(lock(dir2.path()).is_none(), "symlinked lock is refused");
+
+        let dir3 = tempfile::tempdir().expect("tempdir");
+        let fifo = lock_path(dir3.path());
+        let raw = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: fresh temp path.
+        assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+        assert!(
+            lock(dir3.path()).is_none(),
+            "FIFO lock returns None without hanging"
+        );
     }
 }

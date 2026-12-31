@@ -1644,7 +1644,7 @@ fn init_installs_the_hook_only_when_enabled() {
         .assert()
         .success()
         .stdout(
-            predicate::str::contains("builtin cd \"$target\"")
+            predicate::str::contains("builtin cd -- \"$target\"")
                 .and(predicate::str::contains("overdosecd hook").not()),
         );
 
@@ -3965,7 +3965,7 @@ fn profile_round_trips_and_enter_applies_it() {
         .stdout(
             predicate::str::contains("export EDITOR='vim'")
                 .and(predicate::str::contains("export GREETING='it'\\''s fine'"))
-                .and(predicate::str::contains("echo entered || printf")),
+                .and(predicate::str::contains("{\necho entered\n} || printf")),
         )
         .stderr(predicate::str::contains("running: echo entered"));
 
@@ -3978,7 +3978,7 @@ fn profile_round_trips_and_enter_applies_it() {
         .success()
         .stdout(
             predicate::str::contains("set -gx EDITOR 'vim'")
-                .and(predicate::str::contains("echo entered; or echo")),
+                .and(predicate::str::contains("echo entered\nor echo")),
         );
 
     // A jumped-to directory without a profile stays silent.
@@ -4277,4 +4277,383 @@ fn doctor_reports_planted_profile_control_characters() {
         .assert()
         .code(1)
         .stdout(predicate::str::contains("env key"));
+}
+
+#[test]
+fn planted_relative_path_is_refused_by_goto_and_reported_by_doctor() {
+    let sandbox = Sandbox::new();
+    sandbox.add(&sandbox.project("overdosecd"));
+    let connection = rusqlite::Connection::open(sandbox.index_file()).expect("open database");
+    connection
+        .execute(
+            "UPDATE projects SET path = '..' WHERE name = 'overdosecd'",
+            [],
+        )
+        .expect("plant relative path");
+    drop(connection);
+
+    sandbox
+        .cmd()
+        .args(["goto", "overdosecd"])
+        .assert()
+        .failure()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("must be an absolute path"));
+
+    sandbox
+        .cmd()
+        .arg("doctor")
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("relative path:"));
+
+    let connection = rusqlite::Connection::open(sandbox.index_file()).expect("open database");
+    connection
+        .execute(
+            "UPDATE projects SET path = '-' WHERE name = 'overdosecd'",
+            [],
+        )
+        .expect("plant dash path");
+    drop(connection);
+
+    sandbox
+        .cmd()
+        .args(["goto", "overdosecd"])
+        .assert()
+        .failure()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("must be an absolute path"));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_wal_sidecar_is_refused_and_reported_once() {
+    let sandbox = Sandbox::new();
+    sandbox.add(&sandbox.project("overdosecd"));
+    let real = sandbox.data.join("real-wal");
+    fs::write(&real, b"").expect("create target");
+    let wal = sandbox.data.join("projects.db-wal");
+    let _ = fs::remove_file(&wal);
+    std::os::unix::fs::symlink(&real, &wal).expect("plant wal symlink");
+
+    sandbox
+        .cmd()
+        .arg("list")
+        .assert()
+        .failure()
+        .code(3)
+        .stderr(predicate::str::contains("symbolic link"));
+
+    let out = sandbox.cmd().arg("doctor").output().expect("doctor");
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let matches = stdout.matches("projects.db-wal").count();
+    assert_eq!(matches, 1, "sidecar symlink reported once: {stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn fifo_and_oversized_config_fail_cleanly_without_hanging() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let sandbox = Sandbox::new();
+    fs::create_dir_all(&sandbox.root).unwrap();
+    let fifo = sandbox.root.join("config.fifo");
+    let raw = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: fresh temp path.
+    assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+
+    sandbox
+        .cmd()
+        .env("OVERDOSECD_CONFIG", &fifo)
+        .arg("list")
+        .assert()
+        .failure()
+        .code(3);
+
+    sandbox
+        .cmd()
+        .env("OVERDOSECD_CONFIG", &fifo)
+        .arg("doctor")
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("config:"));
+
+    let huge = sandbox.root.join("huge.toml");
+    let f = fs::File::create(&huge).unwrap();
+    f.set_len((1 << 20) + 1).unwrap();
+    sandbox
+        .cmd()
+        .env("OVERDOSECD_CONFIG", &huge)
+        .arg("list")
+        .assert()
+        .failure()
+        .code(3);
+}
+
+#[test]
+fn relative_import_env_overrides_are_refused() {
+    let sandbox = Sandbox::new();
+    for (source, var) in [
+        ("zoxide", "_ZO_DATA_DIR"),
+        ("autojump", "AUTOJUMP_DATA_DIR"),
+        ("zsh-z", "ZSHZ_DATA"),
+    ] {
+        sandbox
+            .cmd()
+            .env(var, "relative/dir")
+            .args(["import", source])
+            .assert()
+            .failure()
+            .code(1)
+            .stderr(predicate::str::contains("must be an absolute path"));
+    }
+}
+
+#[test]
+fn wrapper_enter_guards_comments_semicolons_and_background_in_bash_and_zsh() {
+    let sandbox = Sandbox::new();
+    let project = sandbox.project("alpha");
+    sandbox.add(&project);
+    let config = sandbox.write_config("[general]\nhooks = true\n");
+    let binary = Path::new(env!("CARGO_BIN_EXE_overdosecd"));
+    let path = format!(
+        "{}:{}",
+        binary.parent().expect("binary parent").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    for cmd in ["false # trailing comment", "echo ok;", "true &"] {
+        let conn = rusqlite::Connection::open(sandbox.index_file()).expect("open db");
+        conn.execute("UPDATE projects SET enter_cmd = ?1", [cmd])
+            .expect("set enter_cmd");
+        drop(conn);
+
+        for shell in ["bash", "zsh"] {
+            let output = std::process::Command::new(shell)
+                .arg("-c")
+                .arg(format!(
+                    "eval \"$(overdosecd init {shell})\"; ocd alpha; printf 'STATUS=%s\\n' \"$?\""
+                ))
+                .env("PATH", &path)
+                .env("HOME", &sandbox.root)
+                .env("OVERDOSECD_DATA_DIR", &sandbox.data)
+                .env("OVERDOSECD_CONFIG", &config)
+                .env("NO_COLOR", "1")
+                .output()
+                .expect("run shell");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("STATUS=0"),
+                "{shell} cmd={cmd:?}: stdout={stdout:?} stderr={stderr:?}"
+            );
+            if cmd.starts_with("false") {
+                assert!(
+                    stderr.contains("enter command failed"),
+                    "{shell} must warn on commented failure: stderr={stderr:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn wrapper_leading_no_track_and_ifs_safety_in_bash_and_zsh() {
+    let sandbox = Sandbox::new();
+    let project = sandbox.project("my app");
+    sandbox.add(&project);
+    let binary = Path::new(env!("CARGO_BIN_EXE_overdosecd"));
+    let path = format!(
+        "{}:{}",
+        binary.parent().expect("binary parent").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    for shell in ["bash", "zsh"] {
+        let output = std::process::Command::new(shell)
+            .arg("-c")
+            .arg(format!(
+                "eval \"$(overdosecd init {shell})\"; IFS=:; ocd --no-track my app; pwd"
+            ))
+            .env("PATH", &path)
+            .env("HOME", &sandbox.root)
+            .env("OVERDOSECD_DATA_DIR", &sandbox.data)
+            .env("NO_COLOR", "1")
+            .output()
+            .expect("run shell");
+        assert!(
+            output.status.success(),
+            "{shell}: stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            sandbox.canonical(&project),
+            "{shell} jump target"
+        );
+    }
+
+    let conn = rusqlite::Connection::open(sandbox.index_file()).expect("open db");
+    let uses: i64 = conn
+        .query_row("SELECT use_count FROM projects", [], |row| row.get(0))
+        .expect("use_count");
+    assert_eq!(uses, 0, "--no-track must not increment use_count");
+}
+
+#[test]
+fn list_since_trims_control_whitespace_and_list_json_escapes_dangerous_chars() {
+    let sandbox = Sandbox::new();
+    sandbox.add(&sandbox.project("alpha"));
+
+    sandbox
+        .cmd()
+        .args(["list", "--since", "\t7d\n"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("no projects jumped to since 7d"));
+
+    let conn = rusqlite::Connection::open(sandbox.index_file()).expect("open db");
+    conn.execute(
+        "UPDATE projects SET name = ?1 WHERE name = 'alpha'",
+        ["a\u{202e}b\u{9b}c\u{7f}d"],
+    )
+    .expect("plant bidi/c1/del");
+    drop(conn);
+
+    let out = sandbox
+        .cmd()
+        .args(["list", "--json"])
+        .output()
+        .expect("list --json");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).expect("utf-8");
+    assert!(
+        !stdout
+            .chars()
+            .any(|ch| matches!(ch, '\u{202e}' | '\u{9b}' | '\u{7f}')),
+        "no raw dangerous chars in JSON output: {stdout:?}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("valid JSON");
+    assert_eq!(
+        parsed["projects"][0]["name"].as_str(),
+        Some("a\u{202e}b\u{9b}c\u{7f}d")
+    );
+}
+
+#[test]
+fn completions_is_lenient_with_bogus_env_vars() {
+    let sandbox = Sandbox::new();
+    sandbox
+        .cmd()
+        .env("OVERDOSECD_COLOR", "bogus")
+        .env("OVERDOSECD_THEME", "bogus")
+        .args(["completions", "bash"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("_overdosecd"));
+}
+
+#[test]
+fn scan_rejects_max_depth_zero_and_depth_one_lists_direct_children() {
+    let sandbox = Sandbox::new();
+    let root = sandbox.root.join("scan-root");
+    let child = root.join("child");
+    let grand = child.join("grand");
+    fs::create_dir_all(&grand).unwrap();
+    fs::write(child.join("Cargo.toml"), "[package]").unwrap();
+
+    sandbox
+        .cmd()
+        .args(["scan", "--home", "--max-depth", "0"])
+        .assert()
+        .code(2);
+
+    sandbox
+        .cmd()
+        .arg("scan")
+        .arg(&root)
+        .args(["--max-depth", "1"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("child (project)")
+                .and(predicate::str::contains("grand").not()),
+        );
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_flags_invalid_env_key_visits_perms_and_0575_data_dir() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = Sandbox::new();
+    sandbox.add(&sandbox.project("overdosecd"));
+    let conn = rusqlite::Connection::open(sandbox.index_file()).expect("open db");
+    let planted = serde_json::json!({"BAD NAME": "value"}).to_string();
+    conn.execute("UPDATE projects SET env = ?1", [planted])
+        .unwrap();
+    drop(conn);
+
+    let visits = sandbox.data.join("hook-visits.json");
+    let visits_lock = sandbox.data.join("hook-visits.lock");
+    fs::write(&visits, "{}").unwrap();
+    fs::write(&visits_lock, "").unwrap();
+    fs::set_permissions(&visits, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(&visits_lock, fs::Permissions::from_mode(0o644)).unwrap();
+
+    sandbox.cmd().arg("doctor").assert().code(1).stdout(
+        predicate::str::contains("invalid profile env key")
+            .and(predicate::str::contains("hook-visits.json is mode 0644"))
+            .and(predicate::str::contains("hook-visits.lock is mode 0644")),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn hook_uses_id_for_path_and_survives_fifo_lock() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let sandbox = Sandbox::new();
+    let project = sandbox.project("alpha");
+    sandbox.add(&project);
+    let config = sandbox.write_config("[general]\nhook = true\nhint = true\n");
+
+    sandbox
+        .cmd()
+        .env("OVERDOSECD_CONFIG", &config)
+        .current_dir(&project)
+        .arg("hook")
+        .assert()
+        .success();
+
+    let conn = rusqlite::Connection::open(sandbox.index_file()).expect("open db");
+    let uses: i64 = conn
+        .query_row("SELECT use_count FROM projects", [], |row| row.get(0))
+        .expect("use_count");
+    assert_eq!(uses, 1);
+    drop(conn);
+
+    // Plant a FIFO at hook-visits.lock and visit an unindexed dir: hook must
+    // exit 0 immediately without hanging.
+    let unindexed = sandbox.project("unindexed");
+    let lock = sandbox.data.join("hook-visits.lock");
+    let raw = CString::new(lock.as_os_str().as_bytes()).unwrap();
+    // SAFETY: fresh temp path.
+    assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+    sandbox
+        .cmd()
+        .env("OVERDOSECD_CONFIG", &config)
+        .current_dir(&unindexed)
+        .arg("hook")
+        .assert()
+        .success();
 }

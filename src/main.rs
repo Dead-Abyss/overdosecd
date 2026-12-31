@@ -81,6 +81,7 @@ fn run(cli: Cli) -> Result<i32> {
         cli.command,
         Command::Doctor(_)
             | Command::Complete { .. }
+            | Command::Completions { .. }
             | Command::Hook
             | Command::Init { .. }
             | Command::Enter { .. }
@@ -330,16 +331,20 @@ fn cmd_list(store: &SqliteStore, args: ListArgs) -> Result<()> {
 
     if args.json {
         let file = StoreFile::new(visible);
-        // Pretty JSON is multi-line by design; the raw sink keeps the
-        // trailing newline a line-oriented `curl | head` expects.
-        let mut body = serde_json::to_string_pretty(&file)?;
+        // Pretty JSON is multi-line by design; escape any dangerous character
+        // (bidi, C1, DEL, invisibles) as `\uXXXX` so the JSON stays valid,
+        // lossless, and safe for the output funnel.
+        let mut body = escape_json_dangerous(&serde_json::to_string_pretty(&file)?);
         body.push('\n');
         output::print(&body)
     } else if visible.is_empty() {
         if let Some(kind) = args.kind {
             output::print_line(&format!("no {} projects indexed", kind.label()))
         } else if let Some(raw) = &args.since {
-            output::print_line(&format!("no projects jumped to since {raw}"))
+            output::print_line(&format!(
+                "no projects jumped to since {}",
+                sanitize::text(raw.trim())
+            ))
         } else {
             output::print_line("no projects yet. run `overdosecd add <path>` to get started.")
         }
@@ -351,6 +356,29 @@ fn cmd_list(store: &SqliteStore, args: ListArgs) -> Result<()> {
             output::terminal_width(),
         ))
     }
+}
+
+/// Escapes any terminal-dangerous character (except `\n`, which pretty JSON
+/// uses for formatting) as JSON `\uXXXX` escapes, keeping valid lossless JSON.
+fn escape_json_dangerous(raw: &str) -> String {
+    if !raw
+        .chars()
+        .any(|ch| ch != '\n' && sanitize::is_dangerous(ch))
+    {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch != '\n' && sanitize::is_dangerous(ch) {
+            let mut buf = [0u16; 2];
+            for unit in ch.encode_utf16(&mut buf) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Resolves a query to its best match. Under `--debug`, every ranked
@@ -406,21 +434,22 @@ fn cmd_hook(store: &SqliteStore, data_dir: &Path, hooks: output::HookSettings) {
     let Ok(current) = project::normalize(&cwd) else {
         return;
     };
-    let projects = match store.load() {
-        Ok(projects) => projects,
-        Err(err) => {
-            warn(format!("cd hook could not read the index: {err}"));
+    if let Some(raw) = current.to_str() {
+        let id = match store.id_for_path(raw) {
+            Ok(id) => id,
+            Err(err) => {
+                warn(format!("cd hook could not read the index: {err}"));
+                return;
+            }
+        };
+        if let Some(id) = id {
+            if hooks.record
+                && let Err(err) = store.record_use(&id, Utc::now())
+            {
+                warn(format!("cd hook could not record the jump: {err}"));
+            }
             return;
         }
-    };
-
-    if let Some(project) = projects.iter().find(|project| project.path == current) {
-        if hooks.record
-            && let Err(err) = store.record_use(&project.id, Utc::now())
-        {
-            warn(format!("cd hook could not record the jump: {err}"));
-        }
-        return;
     }
 
     if !hooks.hint {
@@ -478,15 +507,16 @@ fn cmd_goto(
             && (!confident || found.all_confident())
             && let Some(path) = worktree_for(&projects[found.index].path, branch)
         {
-            // Same existence rule as the normal path: a registrations file
-            // can name a checkout that no longer exists.
+            // Same absolute-path and existence rules as the normal path: a
+            // registrations file can name a checkout that no longer exists.
+            output::require_jump_path(&path)?;
             if !path.exists() {
                 return Err(Error::StaleDirectory {
                     name: format!("{}:{branch}", found.name),
                     path,
                 });
             }
-            return print_path(&path);
+            return output::print_jump_path(&path);
         }
     }
 
@@ -506,6 +536,7 @@ fn cmd_goto(
             reason,
         });
     }
+    output::require_jump_path(&found.path)?;
     if !found.path.exists() {
         return Err(Error::StaleDirectory {
             name: found.name,
@@ -516,7 +547,7 @@ fn cmd_goto(
     // The jump itself must never fail because of bookkeeping: print the path
     // first, then record usage and degrade lock or save failures to a warning.
     let id = projects[found.index].id.clone();
-    print_path(&found.path)?;
+    output::print_jump_path(&found.path)?;
 
     if !no_track {
         let now = Utc::now();
@@ -544,21 +575,6 @@ fn worktree_for(project: &Path, branch: &str) -> Option<PathBuf> {
             |worktree| matches!(&worktree.branch, Some(git::Branch::Named(name)) if name == branch),
         )
         .map(|worktree| worktree.path)
-}
-
-/// Prints a jump target. The line is captured by `cd "$(overdosecd goto …)"`,
-/// so a path a terminal would mangle is refused rather than escaped: an
-/// escaped path would be a wrong path.
-fn print_path(path: &Path) -> Result<()> {
-    // `goto` is machine output: an escaped or lossy path is a wrong path, so
-    // a dangerous or non-UTF-8 one is refused rather than rendered.
-    let Some(rendered) = path.to_str() else {
-        return Err(Error::NonUtf8Path(path.to_path_buf()));
-    };
-    if sanitize::contains_dangerous(rendered) {
-        return Err(Error::UnsafePath(sanitize::text(rendered)));
-    }
-    output::print_line(rendered)
 }
 
 fn cmd_info(store: &SqliteStore, query: &str, matching: &MatcherConfig, debug: bool) -> Result<()> {
@@ -756,6 +772,10 @@ fn cmd_rename(
     let (id, current_name) = resolve_id(store, old, matching, debug)?;
 
     let message = store.update(move |projects| {
+        if !projects.iter().any(|project| project.id == id) {
+            return Err(Error::NoLongerIndexed(current_name));
+        }
+
         let collision = projects
             .iter()
             .find(|project| project.id != id && project.name.eq_ignore_ascii_case(&new))
@@ -1030,6 +1050,7 @@ fn cmd_import(store: &SqliteStore, args: ImportArgs) -> Result<()> {
         home.as_deref(),
         args.min_score,
         args.limit,
+        !args.dry_run,
     );
 
     if args.dry_run {
@@ -1244,7 +1265,9 @@ fn cmd_doctor(
         };
         if !repairs.is_empty() {
             let requested = repairs.len();
-            let applied = store.update(|projects| Ok(doctor::apply_repairs(projects, &repairs)))?;
+            let prepared = doctor::prepare_repairs(&repairs);
+            let applied =
+                store.update(|projects| Ok(doctor::apply_repairs(projects, &prepared)))?;
             output::print_line(&format!("repaired {applied} of {requested} stale projects"))?;
             projects = store.load()?;
         }
@@ -1262,7 +1285,11 @@ fn cmd_doctor(
     };
 
     let mut report = doctor::inspect(data_dir, &projects);
-    report.issues.extend(link_issues);
+    for issue in link_issues {
+        if !report.issues.contains(&issue) {
+            report.issues.push(issue);
+        }
+    }
     if let config::Status::Invalid { path, message } = &config_status {
         report.issues.push(doctor::Issue::ConfigProblem {
             path: path.clone(),
@@ -1331,5 +1358,21 @@ mod tests {
             .map(|project| project.name.as_str())
             .collect();
         assert_eq!(names, ["alpha", "bravo"]);
+    }
+
+    #[test]
+    fn json_output_escapes_dangerous_chars_and_round_trips() {
+        let mut proj = Project::for_test("a\u{202e}b\u{9b}c\u{7f}d", "/tmp/test");
+        proj.notes.push("n\u{200b}\u{feff}".to_owned());
+        let file = StoreFile::new(vec![proj]);
+        let raw = serde_json::to_string_pretty(&file).expect("serialize");
+        let escaped = escape_json_dangerous(&raw);
+        assert!(
+            sanitize::foreign_escape_multiline(&escaped).is_none(),
+            "output funnel accepts escaped JSON: {escaped:?}"
+        );
+        let parsed: StoreFile = serde_json::from_str(&escaped).expect("round-trip JSON");
+        assert_eq!(parsed.projects[0].name, "a\u{202e}b\u{9b}c\u{7f}d");
+        assert_eq!(parsed.projects[0].notes, vec!["n\u{200b}\u{feff}"]);
     }
 }

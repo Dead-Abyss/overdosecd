@@ -478,14 +478,23 @@ fn draw_input(frame: &mut Frame, area: Rect, picker: &Picker, palette: &Palette)
     if cursor {
         let offset =
             UnicodeWidthStr::width(prompt.as_str()) + UnicodeWidthStr::width(text.as_str());
-        // Clamp to the input column, not the whole row: the counter column
-        // beside it must never receive the cursor.
-        let x = area
-            .x
-            .saturating_add(u16::try_from(offset).unwrap_or(u16::MAX))
-            .min(columns[0].right().saturating_sub(1));
-        frame.set_cursor_position((x, area.y));
+        if let Some(pos) = input_cursor(columns[0], offset) {
+            frame.set_cursor_position(pos);
+        }
     }
+}
+
+/// Computes the cursor position inside `column`, or `None` when the column has
+/// no width (so a narrow bordered frame never places the cursor on the border).
+fn input_cursor(column: Rect, offset: usize) -> Option<(u16, u16)> {
+    if column.width == 0 {
+        return None;
+    }
+    let x = column
+        .x
+        .saturating_add(u16::try_from(offset).unwrap_or(u16::MAX))
+        .min(column.right().saturating_sub(1));
+    Some((x, column.y))
 }
 
 fn draw_status(frame: &mut Frame, area: Rect, picker: &Picker, palette: &Palette) {
@@ -712,5 +721,26 @@ mod tests {
         ] {
             assert!(!hint(mode).is_empty(), "{mode:?}");
         }
+    }
+
+    #[test]
+    fn narrow_bordered_frame_does_not_place_cursor_on_left_border() {
+        use ratatui::backend::Backend;
+
+        assert_eq!(input_cursor(Rect::new(1, 3, 0, 1), 2), None);
+        assert_eq!(input_cursor(Rect::new(1, 3, 4, 1), 99), Some((4, 3)));
+
+        let backend = ratatui::backend::TestBackend::new(12, 6);
+        let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+        let mut picker = test_picker();
+        terminal
+            .draw(|frame| draw(frame, &mut picker, None, false, true))
+            .expect("draw");
+        let pos = terminal.backend_mut().get_cursor_position().expect("pos");
+        assert_ne!(
+            pos,
+            ratatui::layout::Position { x: 0, y: 3 },
+            "cursor must never land on the left border of the input row: {pos:?}"
+        );
     }
 }

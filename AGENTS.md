@@ -83,8 +83,9 @@ cargo test --test cli ambiguous_query_lists_candidates_with_exit_1 # integration
   `quoted` for diagnostics); every human-facing sink escapes through it
   (`list`, `info`, `--debug`, `doctor`, picker rows/details/status, the hook's
   hint, every `Error` `Display`), while machine output **refuses** a dangerous
-  value instead of escaping it: `goto` and `ui` print nothing and exit `1`
-  (`Error::UnsafePath`, a sanitized path would be a wrong path), and
+  value instead of escaping it: `goto` and `ui` share `output::print_jump_path`,
+  printing nothing and exiting `1` (`Error::RelativePath`, `Error::NonUtf8Path`,
+  or `Error::UnsafePath`), and
   `matcher::completion_candidates` drops dangerous names/aliases/tags because
   the shell pastes completion output into the command line. `git::read_remote`
   and `git::current_branch` refuse hostile metadata (the project still
@@ -92,7 +93,9 @@ cargo test --test cli ambiguous_query_lists_candidates_with_exit_1 # integration
   `output::print`/`print_line`/`print_stderr*` are the funnel: they reject any
   escape or BEL that is not one of overdosecd's own SGR colour changes
   (`sanitize::foreign_escape`), so a missed renderer fails closed with
-  `Error::UnsafeOutput` (exit `3`) instead of leaking a sequence.
+  `Error::UnsafeOutput` (exit `3`) instead of leaking a sequence. `list --json`
+  escapes terminal-dangerous characters (except `\n`) as `\uXXXX` so the JSON
+  stays valid and passes the output funnel.
 - `project::normalize` canonicalizes so stored paths stay `cd`-able.
 - Exit codes live in `Error::exit_code()` (`src/error.rs`): 0 ok, 1 user errors
   (no/ambiguous match, missing or stale directory, duplicate, ...), 2 clap usage,
@@ -110,11 +113,16 @@ cargo test --test cli ambiguous_query_lists_candidates_with_exit_1 # integration
   `XDG_*` values ignored per the spec. An unset `$HOME` errors instead of
   resolving through `getpwuid` (recorded trade-off).
 - Store files are not trusted by name: every open refuses a symbolic link
-  (`paths::refuse_symlink`) for the SQLite database, home cache, and
-  visit counters — a planted `projects.db -> /elsewhere` used to be written
-  through, mode included. Rebuildable files (`home-dirs.json`,
+  (`paths::refuse_symlink`) for the SQLite database and its `-wal`/`-shm`/
+  `-journal` sidecars, home cache, visit counters, and migration/visit lock
+  files (`paths::open_lock_file` uses `O_NOFOLLOW | O_NONBLOCK`, mode `0600`,
+  and checks `is_file()`) — a planted `projects.db -> /elsewhere` used to be
+  written through, mode included, and a FIFO at `hook-visits.lock` would hang
+  every `cd`. Rebuildable files (`home-dirs.json`,
   `hook-visits.json`) treat a link as absent and rescan instead of failing.
-  `doctor` reports a link as `symlink:` for every store file, and survives a
+  `doctor` reports a link as `symlink:` for every store file (sidecars and lock
+  files included), checks `hook-visits.json`/`hook-visits.lock` modes, checks
+  owner write bits (`mode & 0o200` + `access(W_OK)`), and survives a
   symlinked database to do it (`load` reports it and `schema_version` tolerates
   it). Paths entering the index must be valid UTF-8
   (`Error::NonUtf8Path`): the old SQLite path used to store a lossy `U+FFFD`
@@ -125,7 +133,10 @@ cargo test --test cli ambiguous_query_lists_candidates_with_exit_1 # integration
   durable.
 - Config file (`src/config.rs`): `~/.config/overdosecd/config.toml`, overridable with
   `$OVERDOSECD_CONFIG` (which must exist). Missing file = built-in defaults, malformed
-  file = exit `3`; never a silent fallback. Settings resolve flag > env > config >
+  file = exit `3`; never a silent fallback. Reads go through
+  `paths::open_follow_io` with a 1 MiB cap (`MAX_CONFIG_BYTES`), preserving
+  symlinked dotfile configs while refusing FIFOs, directories, oversized files,
+  and invalid UTF-8. Settings resolve flag > env > config >
   default. `doctor` is deliberately tolerant: it reports a broken config as an issue
   instead of exiting `3`. `[general]` carries `color`, `hook`, `hint`,
   `hooks` (entry profiles); all three switches default to `false` and
@@ -173,8 +184,10 @@ cargo test --test cli ambiguous_query_lists_candidates_with_exit_1 # integration
   directory fails reads too: SQLite's WAL needs write access beside the file.
 - `[storage] backend` is retired: it still parses (so a 0.2.0 config loads;
   `deny_unknown_fields` would otherwise reject the whole file) and is ignored;
-  `doctor` reports it as a stale key. `doctor` and `complete` are dispatched
-  before the strict config load, so a broken config cannot fail them.
+  `doctor` reports it as a stale key. `doctor` and `complete` (plus
+  `completions`, `init`, `hook`, `enter`) are dispatched before the strict
+  config load and are lenient on env/migration errors, so a broken config or
+  bogus env var cannot fail them.
 - `doctor` reports the SQLite schema version, checks the database's
   permissions, the data directory's mode (`0700` expected on
   Unix), and indexed values for control characters, flags orphaned
@@ -184,7 +197,9 @@ cargo test --test cli ambiguous_query_lists_candidates_with_exit_1 # integration
   prefix).
 - `migrate` (`src/migrate.rs`) moves `projects.json` into `projects.db` and
   renames the original to `projects.json.migrated-<ts>` (a name that already
-  exists gets a numeric suffix, so older backups are never overwritten). Startup
+  exists gets a numeric suffix, so older backups are never overwritten). It
+  serializes concurrent runs with a private flock (`projects.json.migrate.lock`)
+  and writes the transient marker via `paths::write_private`. Startup
   runs it automatically before any command touches the index (`migrate::auto`);
   strict commands surface a refusal (`MigrationClash`, exit 1, when the database
   already holds projects; the quarantine error, exit 3, for a corrupt file)
@@ -194,7 +209,8 @@ cargo test --test cli ambiguous_query_lists_candidates_with_exit_1 # integration
   gone) and reuses an empty database.
 - `overdosecd import zoxide|autojump|zsh-z` (`src/import.rs`) reads each tool's
   own store at its default location or the tool's env override (`_ZO_DATA_DIR`,
-  `AUTOJUMP_DATA_DIR`, `$ZSHZ_DATA`), never a shell-out. zoxide's `db.zo` is
+  `AUTOJUMP_DATA_DIR`, `$ZSHZ_DATA` — all validated absolute via
+  `paths::absolute`), never a shell-out. zoxide's `db.zo` is
   parsed by hand — bincode 1.x legacy (fixint, little-endian) framing: `u32`
   version 3, `u64` count, then per entry `u64 len` + UTF-8 path + `f64` rank +
   `u64` epoch; `bincode` is a dev-dependency oracle for the fixtures, and the
@@ -225,7 +241,8 @@ cargo test --test cli ambiguous_query_lists_candidates_with_exit_1 # integration
 - The cd hook (`src/hook.rs`, `overdosecd hook`, hidden) is dispatched before the
   strict config load like `doctor`/`complete`. `[general] hook = true` records
   a jump when the current directory is an indexed project
-  (`SqliteStore::record_use`, a real `usage` row); `[general] hint = true`
+  (via `SqliteStore::id_for_path`, an index lookup instead of loading the whole
+  table, then `SqliteStore::record_use`, a real `usage` row); `[general] hint = true`
   counts visits to directories that are not indexed in `hook-visits.json`
   (0600, atomic, rebuildable, never quarantined — 3 visits, 14-day hint
   cooldown, 30-day decay, and a 500-entry cap, all fixed constants). The hook
@@ -239,8 +256,11 @@ cargo test --test cli ambiguous_query_lists_candidates_with_exit_1 # integration
   wrapper* only carries the `enter` call when the switch was on at `init`
   time, so a default install pays no extra process per jump. `enter` resolves
   the just-entered path with `SqliteStore::profile_for_path` (the UNIQUE-index
-  lookup), then prints quoted shell code — bash/zsh `export` + `|| printf`
-  warning, fish `set -gx` + `or echo` — that the wrapper `eval`s/`source`s.
+  lookup), then prints quoted shell code — bash/zsh `export` plus a grouped
+  `{\n{cmd}\n} || printf` warning, fish `set -gx` plus newline-separated `or` —
+  that the wrapper `eval`s/`source`s (passing `-- "$target"`). Every jump
+  branch in `ocd` uses `builtin cd --` and ends with `return 0`, and leading
+  `--no-track` is forwarded to `goto`/`ui`.
   It must never break a jump: every failure is a stderr warning with empty
   stdout and exit 0. A planted index cannot smuggle anything in: variable
   names must be shell identifiers, values and the command pass
@@ -433,7 +453,8 @@ cargo test --test cli ambiguous_query_lists_candidates_with_exit_1 # integration
   `notes:` (display-only, like `kind` — never a matcher signal).
 
 - The home fallback (`src/discovery.rs`) never indexes anything: it walks
-  `$HOME` within a depth cap and an entry budget applied *during* the walk
+  `$HOME` within a depth cap (`1..=max_depth`; `--max-depth 0` is rejected by
+  clap) and an entry budget applied *during* the walk
   (`max_entries * 8`, enforced both between directories and inside one wide
   directory, so a planted tree cannot grow the queue before the final
   truncate), without following symlinks, skipping `DEFAULT_SKIP` plus
@@ -486,8 +507,9 @@ mutations on that path. `rename` refuses a case-insensitively taken name unless
 `--force`; idempotent operations succeed with an "already …" note.
 `project::insert` takes the detected `(GitInfo, Kind)` from its caller; `add`,
 `import`, and `doctor --refresh` detect *before* the transaction, because
-`.git` reads under `BEGIN IMMEDIATE` block every other terminal's writes. Only
-the picker's single-project add/repath still detects inside `update`.
+`.git` reads under `BEGIN IMMEDIATE` block every other terminal's writes.
+Picker `add` and `repath` detect before `update` as well
+(`doctor::prepare_repairs`).
 
 `doctor --fix` is the deliberate batch exception: it collects repairs
 interactively outside the lock, then applies them in one `update` that

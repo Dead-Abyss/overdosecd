@@ -228,6 +228,24 @@ pub fn default_name(path: &Path) -> Result<String> {
         })
 }
 
+/// Returns the index of the most specific indexed project whose path equals
+/// or contains `cwd` (component-wise), or `None` when `cwd` is outside every
+/// indexed project.
+pub fn for_cwd(projects: &[Project], cwd: &Path) -> Option<usize> {
+    projects
+        .iter()
+        .enumerate()
+        .filter(|(_, project)| cwd.starts_with(&project.path))
+        .max_by(|(_, a), (_, b)| {
+            a.path
+                .as_os_str()
+                .len()
+                .cmp(&b.path.as_os_str().len())
+                .then_with(|| b.id.cmp(&a.id))
+        })
+        .map(|(index, _)| index)
+}
+
 /// The default display order: pinned first, then most recently used, then
 /// name (case-insensitively). Shared by `list` and the picker so both agree.
 ///
@@ -587,6 +605,19 @@ pub fn set_term(project: &mut Project, kind: TermKind, value: &str, add: bool) -
     }
 }
 
+/// Appends a sanitized single-line note to `project`, returning the message
+/// both the CLI and the picker print. The project name is escaped here: the
+/// CLI prints the message as-is, and the picker's renderer leaves
+/// already-escaped text alone.
+pub fn add_note(project: &mut Project, text: String) -> String {
+    project.notes.push(text);
+    format!(
+        "added note {} to `{}`",
+        project.notes.len(),
+        crate::sanitize::text(&project.name)
+    )
+}
+
 /// Re-resolves a project by id inside [`Store::update`](crate::store::Store::update).
 /// Mutations resolve their target before taking the lock and re-verify here,
 /// since another process may have removed it; `label` names the missing
@@ -877,5 +908,21 @@ mod tests {
         assert_eq!(Kind::parse("go"), Kind::Go);
         assert_eq!(Kind::parse("cobol"), Kind::Unknown);
         assert_eq!(Kind::parse("unknown"), Kind::Unknown);
+    }
+
+    #[test]
+    fn for_cwd_picks_longest_component_prefix() {
+        let projects = vec![
+            Project::for_test("app", "/code/app"),
+            Project::for_test("work", "/code/work"),
+            Project::for_test("sub", "/code/work/sub"),
+        ];
+
+        assert_eq!(for_cwd(&projects, Path::new("/code/app")), Some(0));
+        assert_eq!(for_cwd(&projects, Path::new("/code/app/src/ui")), Some(0));
+        assert_eq!(for_cwd(&projects, Path::new("/code/work/sub/a")), Some(2));
+        assert_eq!(for_cwd(&projects, Path::new("/code/work/other")), Some(1));
+        assert_eq!(for_cwd(&projects, Path::new("/code/app2")), None);
+        assert_eq!(for_cwd(&projects, Path::new("/tmp")), None);
     }
 }

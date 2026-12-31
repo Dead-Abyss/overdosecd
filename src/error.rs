@@ -31,6 +31,15 @@ pub enum Error {
     #[error("no project matched query: {}", sanitize::text(.0))]
     NoMatch(String),
 
+    #[error("no previous project to jump to")]
+    NoPreviousProject,
+
+    #[error(
+        "current directory is not inside any indexed project: {}",
+        sanitize::path(.0)
+    )]
+    NotInProject(PathBuf),
+
     #[error("no projects indexed yet. run `overdosecd add <path>` to get started")]
     EmptyIndex,
 
@@ -225,6 +234,8 @@ mod tests {
     #[test]
     fn exit_codes_follow_the_documented_table() {
         assert_eq!(Error::NoMatch("x".into()).exit_code(), 1);
+        assert_eq!(Error::NoPreviousProject.exit_code(), 1);
+        assert_eq!(Error::NotInProject(PathBuf::from("/tmp/x")).exit_code(), 1);
         assert_eq!(
             Error::Ambiguous {
                 query: "x".into(),
@@ -358,6 +369,7 @@ mod tests {
             }
             .to_string(),
             Error::NoMatch(format!("q{escaped}")).to_string(),
+            Error::NotInProject(PathBuf::from(format!("/tmp/{escaped}"))).to_string(),
             Error::NameTaken {
                 name: format!("n{escaped}"),
                 path: PathBuf::from("/tmp/x"),

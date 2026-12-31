@@ -234,10 +234,26 @@ cargo test --test cli ambiguous_query_lists_candidates_with_exit_1 # integration
   a project named `complete` stays jumpable while the public `completions` is
   reserved.
 - The completion helper (`overdosecd complete <prefix>`, hidden) is dispatched
-  before the config load, like `doctor`: it runs on every TAB press and reads no
-  matcher knobs, so a broken config must not break completion. Reuse
-  `matcher::completion_candidates` (names + aliases + tags, prefix-matched,
-  sorted, stale excluded) rather than writing a second filter.
+  before the config load, like `doctor`: it runs on every TAB press and falls
+  back to default matcher knobs on a broken config so completion never fails.
+  Ordinary prefixes reuse `matcher::completion_candidates` (names + aliases +
+  tags, prefix-matched, sorted, stale excluded) with zero extra git I/O. When
+  `prefix` contains `:`, `worktree_completion_candidates` resolves the repo
+  side confidently via `matcher::best`, collects live `Branch::Named` branches
+  from the checkout and existing sibling worktrees (dropping detached,
+  vanished, and dangerous names), and emits `{repo}:{branch}`. In bash,
+  default `COMP_WORDBREAKS` splits on `:`, so `_ocd` checks
+  `COMP_LINE:0:COMP_POINT` and strips `{repo}:` from `COMPREPLY` when readline
+  split the token.
+- `ocd -` / `overdosecd goto -` is a pre-matcher fast path (checked before the
+  worktree colon split and `resolve`): it picks the most recently used indexed
+  project other than `project::for_cwd` of `$PWD`, validates
+  `output::require_jump_path` before `.exists()` (failing closed on unsafe or
+  relative entries), skips vanished intermediates, and records usage unless
+  `--no-track`. `ocd`'s bash, zsh, and fish wrappers handle a single `-`
+  directly (with optional leading `--no-track`) so errors surface instead of
+  falling back to the picker with `--query="-"`. `project::for_cwd` picks the
+  longest component-wise prefix match and also backs bare `overdosecd info`.
 - The cd hook (`src/hook.rs`, `overdosecd hook`, hidden) is dispatched before the
   strict config load like `doctor`/`complete`. `[general] hook = true` records
   a jump when the current directory is an indexed project
@@ -329,7 +345,7 @@ cargo test --test cli ambiguous_query_lists_candidates_with_exit_1 # integration
   the list geometry the renderer records (`set_list_geometry`).
 - The picker's input modes are `Search` (typing filters; j/k are characters),
   `Nav` (Tab; j/k move) and `Prompt` (the one-line inputs behind `Ctrl+a` and
-  the palette's rename/alias/tag/repath actions). `Ctrl+p` pins, `Ctrl+a`
+  the palette's rename/alias/tag/note/repath actions). `Ctrl+p` pins, `Ctrl+a`
   adds; both go through `Store::update` with a re-verify by id, and add reuses
   `project::insert` (the `cmd_add` path) after expanding `~` and normalizing.
   `matcher::highlight_indices` is display-only and must never feed

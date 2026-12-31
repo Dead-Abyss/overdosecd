@@ -263,6 +263,14 @@ ocd() {{
     return 0
   fi
 
+  # `ocd -` (and `ocd --no-track -`) jumps straight to the previous project;
+  # surface its error directly instead of falling back to the picker with `-`.
+  if [ "$#" -eq 1 ] && [ "$1" = "-" ]; then
+    target="$(command overdosecd goto ${{track:+"$track"}} -- -)" || return 1
+    builtin cd -- "$target" || return 1{enter}
+    return 0
+  fi
+
   if [ -z "$track" ]; then
     case "$1" in
       --cmd)
@@ -332,7 +340,7 @@ const BASH_COMPLETION: &str = r#"
 # Jump-query completion: subcommands for the first word, then names, aliases,
 # and tags from `overdosecd complete`.
 _ocd() {
-  local current candidate
+  local current candidate start=1 repo prefix line_prefix
   current="${COMP_WORDS[COMP_CWORD]}"
   COMPREPLY=()
 
@@ -341,6 +349,35 @@ _ocd() {
       COMPREPLY=($(compgen -W "%COMMANDS%" -- "$current"))
     fi
     return
+  fi
+
+  if [ "${COMP_WORDS[1]}" = "--no-track" ]; then
+    start=2
+  fi
+
+  # Default COMP_WORDBREAKS splits `repo:branch` on `:`, so `ocd repo:<TAB>`
+  # arrives as `(ocd repo :)` and `ocd repo:fi<TAB>` as `(ocd repo : fi)`.
+  # Readline inserts only the part after `:`, so strip `${repo}:` from replies.
+  if [ "${COMP_WORDS[start + 1]}" = ":" ] && { [ "$COMP_CWORD" -eq $((start + 1)) ] || [ "$COMP_CWORD" -eq $((start + 2)) ]; }; then
+    repo="${COMP_WORDS[start]}"
+    if [ "$COMP_CWORD" -eq $((start + 1)) ]; then
+      prefix="${repo}:"
+    else
+      prefix="${repo}:${current}"
+    fi
+    line_prefix="${COMP_LINE:0:COMP_POINT}"
+    case "$line_prefix" in
+      *"${prefix}")
+        while IFS= read -r candidate; do
+          case "$candidate" in
+            "${repo}:"*)
+              COMPREPLY+=("${candidate#"${repo}:"}")
+              ;;
+          esac
+        done < <(command overdosecd complete -- "$prefix")
+        return
+        ;;
+    esac
   fi
 
   if [ "${COMP_WORDS[1]}" = "--no-track" ] && [ "$COMP_CWORD" -eq 2 ]; then
@@ -443,6 +480,16 @@ function ocd
     # selected path.
     if test (count $argv) -eq 0
         set -l target (command overdosecd ui $track)
+        or return 1
+        builtin cd -- $target
+        or return 1{enter}
+        return 0
+    end
+
+    # `ocd -` (and `ocd --no-track -`) jumps straight to the previous project;
+    # surface its error directly instead of falling back to the picker with `-`.
+    if test (count $argv) -eq 1; and test "$argv[1]" = "-"
+        set -l target (command overdosecd goto $track -- -)
         or return 1
         builtin cd -- $target
         or return 1{enter}
@@ -1425,6 +1472,62 @@ mod tests {
         let fish = init_script(Shell::Fish, HookSettings::default());
         assert!(fish.contains("complete -c ocd"));
         assert!(fish.contains("command overdosecd complete"));
+    }
+
+    #[test]
+    fn init_scripts_handle_previous_project_dash_and_bash_colon_completion() {
+        no_color();
+        for shell in [Shell::Bash, Shell::Zsh] {
+            let plain = init_script(shell, HookSettings::default());
+            assert!(
+                plain.contains(r#"if [ "$#" -eq 1 ] && [ "$1" = "-" ]; then"#),
+                "{shell:?} missing dash branch:\n{plain}"
+            );
+            assert!(
+                plain.contains(r#"target="$(command overdosecd goto ${track:+"$track"} -- -)""#),
+                "{shell:?} missing goto - call:\n{plain}"
+            );
+            let with_enter = init_script(
+                shell,
+                HookSettings {
+                    record: false,
+                    hint: false,
+                    enter: true,
+                },
+            );
+            assert_eq!(
+                with_enter.matches("command overdosecd enter").count(),
+                7,
+                "{shell:?} should attach enter to every jump branch"
+            );
+        }
+
+        let fish_plain = init_script(Shell::Fish, HookSettings::default());
+        assert!(
+            fish_plain.contains(r#"if test (count $argv) -eq 1; and test "$argv[1]" = "-""#),
+            "fish missing dash branch:\n{fish_plain}"
+        );
+        assert!(
+            fish_plain.contains("command overdosecd goto $track -- -"),
+            "fish missing goto - call:\n{fish_plain}"
+        );
+        let fish_enter = init_script(
+            Shell::Fish,
+            HookSettings {
+                record: false,
+                hint: false,
+                enter: true,
+            },
+        );
+        assert_eq!(
+            fish_enter.matches("command overdosecd enter fish").count(),
+            7,
+            "fish should attach enter to every jump branch"
+        );
+
+        let bash = init_script(Shell::Bash, HookSettings::default());
+        assert!(bash.contains(r#"line_prefix="${COMP_LINE:0:COMP_POINT}""#));
+        assert!(bash.contains(r#"COMPREPLY+=("${candidate#"${repo}:"}")"#));
     }
 
     #[test]

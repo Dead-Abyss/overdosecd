@@ -4,11 +4,33 @@ All notable changes to this project are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.4.5] - 2026-12-30
+## [0.4.5] - 2026-12-31
 
-Full-repository audit and hardening pass (16 findings): closes symlink/FIFO
-and relative-path gaps, hardens the shell wrappers and entry-profile guard,
-fixes picker Health/mouse/cursor-query bugs, and tightens scale and docs.
+Full-repository audit and hardening pass (16 findings) plus ergonomic
+additions: closes symlink/FIFO and relative-path gaps, hardens the shell
+wrappers and entry-profile guard, fixes picker Health/mouse/cursor-query bugs,
+tightens scale and docs, and adds `ocd -`, worktree branch completion,
+`list --tag`/`--pinned`, bare `info`, and picker note creation.
+
+### Added
+
+- `ocd -` / `overdosecd goto -` jumps straight to the most recently used
+  indexed project other than the one containing `$PWD` (skipping vanished
+  intermediates, failing closed on unsafe/relative paths, honoring
+  `--no-track`, and keeping `ocd --cmd -` CLI-only).
+- Worktree branch completion in `overdosecd complete`: prefixes containing `:`
+  resolve live `Branch::Named` branches from the matched project's current
+  checkout and existing sibling worktrees (skipping detached, vanished, and
+  unsafe names), with Bash `COMP_WORDBREAKS` colon-splitting support so
+  `ocd <repo>:<TAB>` and `ocd <repo>:<prefix><TAB>` work across bash, zsh, and
+  fish without extra git I/O on normal completions.
+- `list --tag <TAG>` (repeatable, AND, case-insensitive) and `list --pinned`
+  filters, with dedicated empty-list messages.
+- Bare `overdosecd info` defaults to the most specific indexed project
+  containing `$PWD` (reusing `project::for_cwd`, omitting the `match:` row).
+- Action palette `add a note` (`Action::NoteAdd` / `PromptKind::NoteAdd`) in
+  the interactive picker so single-line notes can be added without leaving the
+  TUI.
 
 ### Security
 

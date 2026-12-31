@@ -9,12 +9,15 @@ and [README.md](README.md).
 
 ## Current state
 
-0.4.5 (2026-12-30) is the latest release — full-repository audit and
-hardening fixes (16 findings): absolute-path enforcement on jump output and
-import env overrides, `O_NOFOLLOW | O_NONBLOCK` lock files and SQLite sidecar
-checks, bounded config reads, multiline `enter` guards, `ocd --no-track`,
-`discovery::scan` depth semantics, picker Health/batch/cursor fixes, and
-`id_for_path` in `cmd_hook`. 0.4.4 (2026-11-15) was the full-repository review
+0.4.5 (2026-12-31) is the latest release — full-repository audit and
+hardening fixes (16 findings) plus ergonomic additions: absolute-path
+enforcement on jump output and import env overrides, `O_NOFOLLOW | O_NONBLOCK`
+lock files and SQLite sidecar checks, bounded config reads, multiline `enter`
+guards, `ocd --no-track`, `ocd -` previous-project jumping, `<project>:<TAB>`
+worktree branch completion (with Bash `COMP_WORDBREAKS` support),
+`list --tag`/`--pinned`, bare `info` defaulting to `$PWD`, picker note
+creation, `discovery::scan` depth semantics, picker Health/batch/cursor fixes,
+and `id_for_path` in `cmd_hook`. 0.4.4 (2026-11-15) was the full-repository review
 fixes (OCR session `3c611478`, 154 findings): bounded scoring and config, a
 stricter display-safety funnel, a crash-safe migration, locked visit counters,
 fingerprint row diffing, picker state/rendering fixes, and CI/release

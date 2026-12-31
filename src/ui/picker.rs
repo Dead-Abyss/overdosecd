@@ -63,6 +63,9 @@ pub enum RunAction {
         add: bool,
     },
 
+    /// Append a note to one project.
+    AddNote { id: String, text: String },
+
     /// Move a stale project to a new path.
     Repath { id: String, path: String },
 
@@ -836,7 +839,8 @@ impl Picker {
             | Action::AliasAdd
             | Action::AliasRemove
             | Action::TagAdd
-            | Action::TagRemove => Outcome::Continue,
+            | Action::TagRemove
+            | Action::NoteAdd => Outcome::Continue,
             Action::Details => {
                 self.details = !self.details;
                 Outcome::Continue
@@ -946,6 +950,7 @@ impl Picker {
             | PromptKind::AliasRemove
             | PromptKind::TagAdd
             | PromptKind::TagRemove
+            | PromptKind::NoteAdd
             | PromptKind::Repath => String::new(),
         };
         self.open_prompt_with(kind, vec![id], prefill);
@@ -1015,6 +1020,13 @@ impl Picker {
             PromptKind::TagAdd | PromptKind::TagRemove => {
                 self.term_action(TermKind::Tag, kind, targets, input)
             }
+            PromptKind::NoteAdd => match targets.into_iter().next() {
+                Some(id) => Outcome::Run(RunAction::AddNote { id, text: input }),
+                None => {
+                    self.no_target();
+                    Outcome::Continue
+                }
+            },
         }
     }
 
@@ -1978,6 +1990,35 @@ mod tests {
         picker.handle_key(key(KeyCode::Char(':')));
         picker.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
         assert!(picker.palette().query.is_empty());
+    }
+
+    #[test]
+    fn add_note_prompt_targets_highlighted_project_and_rejects_empty() {
+        let mut picker = fixture(&["alpha", "beta"]);
+        picker.handle_key(key(KeyCode::Tab));
+        picker.handle_key(key(KeyCode::Char('m')));
+        picker.handle_key(key(KeyCode::Char('j')));
+        picker.handle_key(key(KeyCode::Char('m')));
+
+        run_palette(&mut picker, "add a note");
+        assert_eq!(picker.mode(), Mode::Prompt);
+        assert_eq!(picker.prompt().kind, PromptKind::NoteAdd);
+        assert!(picker.prompt().input.is_empty());
+
+        // Blank input stays open with a status message.
+        assert_eq!(picker.handle_key(key(KeyCode::Enter)), Outcome::Continue);
+        assert_eq!(picker.mode(), Mode::Prompt);
+        assert_eq!(picker.status().expect("status").text, "enter a value first");
+
+        type_text(&mut picker, "check WAL retry");
+        assert_eq!(
+            picker.handle_key(key(KeyCode::Enter)),
+            Outcome::Run(RunAction::AddNote {
+                id: "beta".to_owned(),
+                text: "check WAL retry".to_owned(),
+            }),
+            "notes apply only to the highlighted project, not marks"
+        );
     }
 
     fn mouse(kind: MouseEventKind) -> MouseEvent {

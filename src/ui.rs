@@ -393,6 +393,10 @@ fn apply(
             set_term(store, picker, kind, &ids, &value, add);
             Ok(None)
         }
+        RunAction::AddNote { id, text } => {
+            add_note(store, picker, &id, &text);
+            Ok(None)
+        }
         RunAction::Repath { id, path } => {
             repath(store, context, picker, &id, &path, home);
             Ok(None)
@@ -606,6 +610,37 @@ fn set_term(
             picker.set_mode(picker::Mode::Search);
             if reload(store, picker, None) {
                 picker.set_status(message, !add && applied == 0);
+            }
+        }
+        Err(err) => picker.set_status(error_status(&err), true),
+    }
+}
+
+/// Appends a single-line note to one project, closing the prompt on success
+/// and reloading so the detail pane reflects the new note right away.
+fn add_note(store: &SqliteStore, picker: &mut Picker, id: &str, text: &str) {
+    let text = match project::sanitize_value("note", text) {
+        Ok(text) => text,
+        Err(err) => {
+            picker.set_status(error_status(&err), true);
+            return;
+        }
+    };
+
+    let target_id = id.to_owned();
+    let label = picker.name_of(id);
+    let result = store.update(move |projects| {
+        let project = project::revalidate(projects, &target_id, label)?;
+        Ok(project::add_note(project, text))
+    });
+
+    match result {
+        Ok(message) => {
+            // Close the prompt immediately so a second Enter cannot append a
+            // duplicate note if reloading fails.
+            picker.set_mode(picker::Mode::Search);
+            if reload(store, picker, Some(id)) {
+                picker.set_status(message, false);
             }
         }
         Err(err) => picker.set_status(error_status(&err), true),
@@ -1607,5 +1642,33 @@ mod tests {
         let status = picker.status().expect("status");
         assert!(status.error);
         assert!(status.text.contains("does not exist"), "{}", status.text);
+    }
+
+    #[test]
+    fn add_note_persists_closes_prompt_and_guards_errors() {
+        let (store, _dir) = store_with(vec![project("alpha", "/x/alpha")]);
+        let mut picker = picker_with(store.load().unwrap());
+        picker.set_mode(Mode::Prompt);
+
+        add_note(&store, &mut picker, "alpha", "bad\nnote");
+        assert_eq!(picker.mode(), Mode::Prompt);
+        assert!(picker.status().expect("status").error);
+
+        add_note(&store, &mut picker, "alpha", "remember me");
+        assert_eq!(picker.mode(), Mode::Search);
+        let status = picker.status().expect("status");
+        assert!(!status.error);
+        assert_eq!(status.text, "added note 1 to `alpha`");
+        assert_eq!(picker.projects()[0].notes, vec!["remember me"]);
+        assert_eq!(store.load().unwrap()[0].notes, vec!["remember me"]);
+
+        add_note(&store, &mut picker, "ghost", "too late");
+        let status = picker.status().expect("status");
+        assert!(status.error);
+        assert!(
+            status.text.contains("no longer in the index"),
+            "{}",
+            status.text
+        );
     }
 }

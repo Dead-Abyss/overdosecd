@@ -39,15 +39,16 @@ overdosecd init fish | source
 | Invocation | What happens |
 | ---------- | ------------ |
 | `ocd` | opens the picker |
+| `ocd -` | jumps to the most recently used project other than the current one |
 | `ocd <query>` | jumps when the match is confident, otherwise opens the picker with the query typed in |
 | `ocd <subcommand> …` | runs the CLI (`add`, `list`, `info`, `doctor`, …) |
-| `ocd --no-track [<query>\|ui]` | run the jump or picker without recording usage |
+| `ocd --no-track [<query>\|-\|ui]` | run the jump or picker without recording usage |
 | `ocd --cmd <anything>` | runs the CLI and nothing else: no picker, never a `cd` |
 | `ocd goto <name>` | jumps to a project whose name collides with a subcommand |
 
 Subcommand names are reserved by the wrapper, so a project actually named `tag`, `list`, `ui`, `note`, or `profile` needs `ocd goto <name>`.
 
-`init` also registers `ocd <TAB>` completion: subcommands first, then indexed names, aliases, and tags; `--no-track` completes as a leading flag (followed by `ui`, `--ui`, or a project query). Missing projects are not offered. On zsh, the `eval` line should come after `compinit` — before that, registration is skipped silently.
+`init` also registers `ocd <TAB>` completion: subcommands first, then indexed names, aliases, and tags, and live `<project>:<branch>` worktree branches after a colon; `--no-track` completes as a leading flag (followed by `ui`, `--ui`, or a project query). Missing projects are not offered. On zsh, the `eval` line should come after `compinit` — before that, registration is skipped silently.
 
 Completion for the `overdosecd` command itself (subcommands and flags) is a separate script:
 
@@ -62,9 +63,9 @@ overdosecd completions fish > ~/.config/fish/completions/overdosecd.fish
 | Command | What it does |
 | ------- | ------------ |
 | `add [PATH] [--name N] [--alias A] [--tag T] [--force]` | index a directory (defaults to `.`); `--force` refreshes the stored git remote and project kind |
-| `list [--sort used\|name\|created] [--type T] [--since WHEN] [--all] [--json]` | what you have indexed; `--type rust` filters by project kind, `--since 7d` or `--since 2026-09-01` by last jump |
-| `goto <query> [--no-track]` | print the best matching path (stdout only); `--confident` exits `1` instead of acting on a fuzzy-only match |
-| `info <query>` | details for one project |
+| `list [--sort used\|name\|created] [--type T] [--tag TAG]… [--pinned] [--since WHEN] [--all] [--json]` | what you have indexed; `--type rust` filters by project kind, repeatable `--tag` by tag (all must match), `--pinned` to pinned entries, `--since 7d` or `--since 2026-09-01` by last jump |
+| `goto <query> [--no-track]` | print the best matching path (stdout only), or the previous project for `-`; `--confident` exits `1` instead of acting on a fuzzy-only match |
+| `info [query]` | details for one project (defaults to the indexed project containing the current directory) |
 | `remove <query> [--yes]` | drop a project from the index |
 | `pin <query>` / `unpin <query>` | keep a project at the top of `list` |
 | `rename <query> <name> [--force]` | rename a project |
@@ -98,6 +99,8 @@ When a path is longer than your terminal, `list` elides the middle (`~/code…/o
 
 - **exact and prefix matches** — project name, alias, tag, or repo name — jump straight away (classes under [Matching](#matching))
 - **everything else opens the picker with the query typed in**: a fuzzy-only match, an ambiguous query, no match, or a vanished directory
+
+`ocd -` (or `overdosecd goto -`) jumps straight to the most recently used indexed project other than the one containing the current directory, skipping vanished intermediates and surfacing an error if none exists.
 
 `overdosecd goto <query>` never opens a picker — that is what scripts get — and `goto --confident` is the flag behind the wrapper: it exits `1` instead of jumping on a fuzzy-only match. Anywhere stdin is not a terminal, `ocd <query>` behaves exactly like `goto`, messages and exit codes included, so nothing scriptable becomes interactive.
 
@@ -156,7 +159,7 @@ In list mode `j` and `k` only move the highlight; `Tab` (or `i` / `/`) returns t
 The action palette is the rest of the CLI inside the picker. Type to filter, `j`/`k` to choose, `Enter` to run:
 
 - **pin / unpin**, **add**, **remove** — the chords above
-- **rename**, **alias ±**, **tag ±** — one-line prompts
+- **rename**, **alias ±**, **tag ±**, **note +** — one-line prompts
 - **toggle details** — path, aliases, tags, notes, remote, use count, live branch, recent jumps
 - **sort**, **hide or show missing projects**, **health** (`Enter` relocates, `x` removes, `r` re-checks), **migrate**, **help**, **quit**
 

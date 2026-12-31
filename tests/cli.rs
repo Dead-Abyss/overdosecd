@@ -4657,3 +4657,483 @@ fn hook_uses_id_for_path_and_survives_fifo_lock() {
         .assert()
         .success();
 }
+
+#[test]
+fn goto_dash_ping_pongs_skips_stale_and_handles_nested_and_outside_projects() {
+    let sandbox = Sandbox::new();
+
+    // Empty index exits 1 with EmptyIndex.
+    sandbox
+        .cmd()
+        .args(["goto", "-"])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("no projects indexed yet"));
+
+    let alpha = sandbox.project("alpha");
+    let beta = sandbox.project("beta");
+    sandbox.add(&alpha);
+    sandbox.add(&beta);
+
+    // Indexed but never used -> NoPreviousProject.
+    sandbox
+        .cmd()
+        .args(["goto", "-"])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("no previous project to jump to"));
+
+    // Use alpha, then beta (beta newest).
+    sandbox.cmd().args(["goto", "alpha"]).assert().success();
+    sandbox.age_last_used("alpha", chrono::Duration::seconds(20));
+    sandbox.cmd().args(["goto", "beta"]).assert().success();
+    sandbox.age_last_used("beta", chrono::Duration::seconds(5));
+
+    // Only beta used recently; from inside beta, `-` jumps to alpha.
+    let beta_sub = beta.join("src");
+    fs::create_dir_all(&beta_sub).unwrap();
+    sandbox
+        .cmd()
+        .current_dir(&beta_sub)
+        .args(["goto", "-"])
+        .assert()
+        .success()
+        .stdout(format!("{}\n", alpha.display()));
+
+    // --debug keeps stdout path-only and notes the previous project on stderr.
+    sandbox
+        .cmd()
+        .current_dir(&alpha)
+        .args(["--debug", "goto", "--no-track", "-"])
+        .assert()
+        .success()
+        .stdout(format!("{}\n", beta.display()))
+        .stderr(predicate::str::contains("debug: previous project -> beta"));
+
+    // --no-track must not bump beta's use_count above 1.
+    let conn = rusqlite::Connection::open(sandbox.index_file()).expect("open db");
+    let beta_uses: i64 = conn
+        .query_row(
+            "SELECT use_count FROM projects WHERE name = 'beta'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("use_count");
+    assert_eq!(beta_uses, 1);
+    drop(conn);
+
+    // Outside any indexed project: `-` picks the most recently used project (alpha).
+    sandbox
+        .cmd()
+        .current_dir(&sandbox.projects)
+        .args(["goto", "-"])
+        .assert()
+        .success()
+        .stdout(format!("{}\n", alpha.display()));
+
+    // Nested indexed projects: standing inside inner jumps back to outer.
+    let outer = sandbox.project("work");
+    let inner = outer.join("sub");
+    fs::create_dir_all(&inner).unwrap();
+    sandbox.add(&outer);
+    sandbox.add(&inner);
+    sandbox.age_last_used("alpha", chrono::Duration::seconds(30));
+    sandbox.age_last_used("beta", chrono::Duration::seconds(40));
+    sandbox.cmd().args(["goto", "work"]).assert().success();
+    sandbox.age_last_used("work", chrono::Duration::seconds(2));
+    sandbox.cmd().args(["goto", "sub"]).assert().success();
+    sandbox
+        .cmd()
+        .current_dir(&inner)
+        .args(["goto", "-"])
+        .assert()
+        .success()
+        .stdout(format!("{}\n", outer.display()));
+
+    // Stale intermediate candidate is skipped for the next existing used project.
+    let gamma = sandbox.project("gamma");
+    sandbox.add(&gamma);
+    sandbox.age_last_used("work", chrono::Duration::seconds(5));
+    sandbox.cmd().args(["goto", "gamma"]).assert().success();
+    sandbox.age_last_used("gamma", chrono::Duration::seconds(1));
+    fs::remove_dir_all(&gamma).unwrap();
+    sandbox
+        .cmd()
+        .current_dir(&inner)
+        .args(["goto", "-"])
+        .assert()
+        .success()
+        .stdout(format!("{}\n", outer.display()));
+
+    // All previously used candidates vanished -> StaleDirectory.
+    let solo = Sandbox::new();
+    let gone = solo.project("gone");
+    solo.add(&gone);
+    solo.cmd().args(["goto", "gone"]).assert().success();
+    fs::remove_dir_all(&gone).unwrap();
+    solo.cmd()
+        .current_dir(&solo.projects)
+        .args(["goto", "-"])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("directory no longer exists"));
+}
+
+#[test]
+fn goto_dash_fails_closed_on_planted_relative_path() {
+    let sandbox = Sandbox::new();
+    let alpha = sandbox.project("alpha");
+    sandbox.add(&alpha);
+    sandbox.cmd().args(["goto", "alpha"]).assert().success();
+
+    let conn = rusqlite::Connection::open(sandbox.index_file()).expect("open db");
+    conn.execute("UPDATE projects SET path = '..'", []).unwrap();
+    drop(conn);
+
+    sandbox
+        .cmd()
+        .current_dir(&sandbox.projects)
+        .args(["goto", "-"])
+        .assert()
+        .failure()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("absolute path"));
+}
+
+#[test]
+fn bash_wrapper_supports_ocd_dash_and_no_track_and_cmd_dash() {
+    let sandbox = Sandbox::new();
+    let alpha = sandbox.project("alpha");
+    let beta = sandbox.project("beta");
+    sandbox.add(&alpha);
+    sandbox.add(&beta);
+
+    let bin = assert_cmd::cargo::cargo_bin!("overdosecd");
+    let bin_dir = bin.parent().expect("bin dir");
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // No previous project yet: `ocd -` fails with exit 1 and stderr message.
+    let output = std::process::Command::new("bash")
+        .env("PATH", &path_env)
+        .env("OVERDOSECD_DATA_DIR", &sandbox.data)
+        .args(["-c", r#"eval "$(overdosecd init bash)"; ocd -"#])
+        .output()
+        .expect("bash");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("no previous project"),
+        "stderr was {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    sandbox.cmd().args(["goto", "alpha"]).assert().success();
+    sandbox.age_last_used("alpha", chrono::Duration::seconds(10));
+    sandbox.cmd().args(["goto", "beta"]).assert().success();
+
+    // `ocd -` changes PWD; `ocd --no-track -` jumps back without recording.
+    let output = std::process::Command::new("bash")
+        .current_dir(&beta)
+        .env("PATH", &path_env)
+        .env("OVERDOSECD_DATA_DIR", &sandbox.data)
+        .args([
+            "-c",
+            r#"eval "$(overdosecd init bash)"; ocd - && echo "1:$PWD" && ocd --no-track - && echo "2:$PWD" && ocd --cmd - && echo "3:$PWD""#,
+        ])
+        .output()
+        .expect("bash");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(&format!("1:{}\n", alpha.display())),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("2:{}\n", beta.display())),
+        "{stdout}"
+    );
+    // `ocd --cmd -` prints alpha's path and does NOT cd away from beta.
+    assert!(
+        stdout.contains(&format!("{}\n3:{}\n", alpha.display(), beta.display())),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn complete_worktree_branches_and_bash_colon_completion() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.project("repo");
+    let wt_fix = sandbox.projects.join("repo-fix");
+    let wt_det = sandbox.projects.join("repo-det");
+    let wt_gone = sandbox.projects.join("repo-gone");
+    fs::create_dir_all(repo.join(".git/worktrees/fix")).unwrap();
+    fs::create_dir_all(repo.join(".git/worktrees/det")).unwrap();
+    fs::create_dir_all(repo.join(".git/worktrees/gone")).unwrap();
+    fs::create_dir_all(&wt_fix).unwrap();
+    fs::create_dir_all(&wt_det).unwrap();
+    fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    for (admin_name, checkout, branch) in [
+        ("fix", &wt_fix, "ref: refs/heads/fix-login\n"),
+        ("det", &wt_det, "0123456789abcdef0123456789abcdef01234567\n"),
+        ("gone", &wt_gone, "ref: refs/heads/fix-gone\n"),
+    ] {
+        let admin = repo.join(".git/worktrees").join(admin_name);
+        fs::write(
+            admin.join("gitdir"),
+            format!("{}\n", checkout.join(".git").display()),
+        )
+        .unwrap();
+        fs::write(admin.join("HEAD"), branch).unwrap();
+        if checkout.exists() {
+            fs::write(
+                checkout.join(".git"),
+                format!("gitdir: {}\n", admin.display()),
+            )
+            .unwrap();
+        }
+    }
+    sandbox.add(&repo);
+
+    // Works even with a broken config file (falls back to default matcher).
+    let broken_cfg = sandbox.write_config("not valid = [toml");
+    sandbox
+        .cmd()
+        .env("OVERDOSECD_CONFIG", &broken_cfg)
+        .args(["complete", "--", "REPO:"])
+        .assert()
+        .success()
+        .stdout("REPO:fix-login\nREPO:main\n");
+
+    sandbox
+        .cmd()
+        .args(["complete", "--", "repo:fi"])
+        .assert()
+        .success()
+        .stdout("repo:fix-login\n");
+
+    // Live bash `_ocd` completion under default COMP_WORDBREAKS colon splitting.
+    let bin = assert_cmd::cargo::cargo_bin!("overdosecd");
+    let bin_dir = bin.parent().expect("bin dir");
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let script = r#"
+eval "$(overdosecd init bash)"
+COMP_WORDS=(ocd repo :)
+COMP_CWORD=2
+COMP_LINE="ocd repo:"
+COMP_POINT=${#COMP_LINE}
+_ocd
+printf "C1:<%s>\n" "${COMPREPLY[*]}"
+
+COMP_WORDS=(ocd repo : fi)
+COMP_CWORD=3
+COMP_LINE="ocd repo:fi"
+COMP_POINT=${#COMP_LINE}
+_ocd
+printf "C2:<%s>\n" "${COMPREPLY[*]}"
+
+COMP_WORDS=(ocd --no-track repo : fi)
+COMP_CWORD=4
+COMP_LINE="ocd --no-track repo:fi"
+COMP_POINT=${#COMP_LINE}
+_ocd
+printf "C3:<%s>\n" "${COMPREPLY[*]}"
+
+COMP_WORDS=(ocd repo :)
+COMP_CWORD=2
+COMP_LINE="ocd repo :"
+COMP_POINT=${#COMP_LINE}
+_ocd
+printf "C4:<%s>\n" "${COMPREPLY[*]}"
+"#;
+    let output = std::process::Command::new("bash")
+        .env("PATH", &path_env)
+        .env("OVERDOSECD_DATA_DIR", &sandbox.data)
+        .args(["-c", script])
+        .output()
+        .expect("bash");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("C1:<fix-login main>\n"), "{stdout}");
+    assert!(stdout.contains("C2:<fix-login>\n"), "{stdout}");
+    assert!(stdout.contains("C3:<fix-login>\n"), "{stdout}");
+    assert!(stdout.contains("C4:<>\n"), "{stdout}");
+}
+
+#[test]
+fn list_filters_by_tag_and_pinned_and_rejects_bad_tags() {
+    let sandbox = Sandbox::new();
+    let alpha = sandbox.project("alpha");
+    let beta = sandbox.project("beta");
+    let gamma = sandbox.project("gamma");
+    fs::write(alpha.join("Cargo.toml"), "[package]").unwrap();
+    fs::write(beta.join("Cargo.toml"), "[package]").unwrap();
+    sandbox
+        .cmd()
+        .arg("add")
+        .arg(&alpha)
+        .args(["--tag", "rust", "--tag", "cli"])
+        .assert()
+        .success();
+    sandbox
+        .cmd()
+        .arg("add")
+        .arg(&beta)
+        .args(["--tag", "rust"])
+        .assert()
+        .success();
+    sandbox.add(&gamma);
+    sandbox.cmd().args(["pin", "alpha"]).assert().success();
+    sandbox.cmd().args(["goto", "alpha"]).assert().success();
+
+    sandbox
+        .cmd()
+        .args(["list", "--tag", "RUST"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("alpha")
+                .and(predicate::str::contains("beta"))
+                .and(predicate::str::contains("gamma").not()),
+        );
+
+    sandbox
+        .cmd()
+        .args(["list", "--tag", "rust", "--tag", "cli"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("alpha")
+                .and(predicate::str::contains("beta").not())
+                .and(predicate::str::contains("gamma").not()),
+        );
+
+    sandbox
+        .cmd()
+        .args(["list", "--pinned"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("alpha")
+                .and(predicate::str::contains("beta").not())
+                .and(predicate::str::contains("gamma").not()),
+        );
+
+    let json_out = sandbox
+        .cmd()
+        .args([
+            "list", "--pinned", "--tag", "rust", "--type", "rust", "--since", "7d", "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let parsed: serde_json::Value = serde_json::from_slice(&json_out).expect("json");
+    assert_eq!(parsed["projects"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["projects"][0]["name"], "alpha");
+
+    // Empty messages.
+    sandbox
+        .cmd()
+        .args(["list", "--tag", "missing"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("no projects tagged `missing`"));
+    sandbox
+        .cmd()
+        .args(["list", "--pinned", "--tag", "missing"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "no projects matched the given filters",
+        ));
+
+    let empty = Sandbox::new();
+    empty
+        .cmd()
+        .args(["list", "--pinned"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("no pinned projects"));
+
+    // Invalid tags fail fast with exit 1.
+    empty
+        .cmd()
+        .args(["list", "--tag", "bad\ntag"])
+        .assert()
+        .failure()
+        .code(1);
+    empty
+        .cmd()
+        .args(["list", "--tag", "   "])
+        .assert()
+        .failure()
+        .code(1);
+}
+
+#[test]
+fn bare_info_defaults_to_cwd_project_and_errors_outside() {
+    let sandbox = Sandbox::new();
+    sandbox
+        .cmd()
+        .arg("info")
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("no projects indexed yet"));
+
+    let alpha = sandbox.project("alpha");
+    let nested = alpha.join("a/b");
+    fs::create_dir_all(&nested).unwrap();
+    sandbox.add(&alpha);
+
+    sandbox
+        .cmd()
+        .current_dir(&alpha)
+        .arg("info")
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("name:")
+                .and(predicate::str::contains("alpha"))
+                .and(predicate::str::contains("match:").not()),
+        );
+
+    sandbox
+        .cmd()
+        .current_dir(&nested)
+        .arg("info")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("alpha").and(predicate::str::contains("match:").not()));
+
+    sandbox
+        .cmd()
+        .current_dir(&sandbox.projects)
+        .arg("info")
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "current directory is not inside any indexed project",
+        ));
+}

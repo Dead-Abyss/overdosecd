@@ -14,6 +14,7 @@ pub enum PromptKind {
     AliasRemove,
     TagAdd,
     TagRemove,
+    NoteAdd,
     Repath,
 }
 
@@ -27,6 +28,7 @@ impl PromptKind {
             PromptKind::AliasRemove => "remove alias: ",
             PromptKind::TagAdd => "add tag: ",
             PromptKind::TagRemove => "remove tag: ",
+            PromptKind::NoteAdd => "add note: ",
             PromptKind::Repath => "new path: ",
         }
     }
@@ -44,6 +46,7 @@ pub enum Action {
     AliasRemove,
     TagAdd,
     TagRemove,
+    NoteAdd,
     Details,
     SortUsed,
     SortName,
@@ -59,7 +62,7 @@ pub enum Action {
 }
 
 impl Action {
-    pub(crate) const ALL: [Action; 21] = [
+    pub(crate) const ALL: [Action; 22] = [
         Action::Jump,
         Action::Pin,
         Action::Add,
@@ -69,6 +72,7 @@ impl Action {
         Action::AliasRemove,
         Action::TagAdd,
         Action::TagRemove,
+        Action::NoteAdd,
         Action::Details,
         Action::SortUsed,
         Action::SortName,
@@ -94,6 +98,7 @@ impl Action {
             Action::AliasRemove => "remove an alias",
             Action::TagAdd => "add a tag",
             Action::TagRemove => "remove a tag",
+            Action::NoteAdd => "add a note",
             Action::Details => "toggle details",
             Action::SortUsed => "sort by last used",
             Action::SortName => "sort by name",
@@ -133,6 +138,7 @@ impl Action {
             Action::AliasRemove => Some(PromptKind::AliasRemove),
             Action::TagAdd => Some(PromptKind::TagAdd),
             Action::TagRemove => Some(PromptKind::TagRemove),
+            Action::NoteAdd => Some(PromptKind::NoteAdd),
             _ => None,
         }
     }
@@ -215,6 +221,7 @@ mod tests {
 
         assert!(palette_matches("zzzz").is_empty());
         assert_eq!(palette_matches("migr")[0], Action::Migrate);
+        assert_eq!(palette_matches("note")[0], Action::NoteAdd);
     }
 
     #[test]
@@ -225,12 +232,14 @@ mod tests {
             "add opens through `enter_add` so it prefills"
         );
         assert_eq!(Action::Rename.prompt(), Some(PromptKind::Rename));
+        assert_eq!(Action::NoteAdd.prompt(), Some(PromptKind::NoteAdd));
         assert_eq!(Action::Jump.prompt(), None);
         assert_eq!(Action::SortName.sort(), Some(SortBy::Name));
         assert_eq!(Action::Help.sort(), None);
 
         assert_eq!(PromptKind::Add.label(), "add path: ");
         assert_eq!(PromptKind::AliasRemove.label(), "remove alias: ");
+        assert_eq!(PromptKind::NoteAdd.label(), "add note: ");
     }
 
     #[test]

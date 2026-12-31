@@ -621,6 +621,28 @@ class Harness:
             str(self.by_name("alpha")),
         )
 
+        self.setup()
+        code, out, _ = self.run(
+            [binary, "ui"],
+            [b"\t", b":", b"add a note", b"\r", b"smoke note", b"\r", b"\x03"],
+        )
+        self.check(
+            "palette note add cancels cleanly",
+            code == 1 and out == "",
+            f"code={code} out={out!r}",
+        )
+        notes = subprocess.run(
+            [binary, "--data-dir", self.data, "note", "list", "alpha"],
+            env=self.env(),
+            capture_output=True,
+            text=True,
+        )
+        self.check(
+            "palette note add persists the note",
+            notes.returncode == 0 and "1. smoke note" in notes.stdout,
+            f"code={notes.returncode} out={notes.stdout!r} err={notes.stderr!r}",
+        )
+
         # Marks make pin/remove act on a batch.
         self.setup()
         code, _, _ = self.run([binary, "ui"], [b"\t", b"m", b"j", b"m", b"\x10", b"\x03"])

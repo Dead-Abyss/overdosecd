@@ -76,6 +76,32 @@ pub fn print_stderr_line(text: &str) -> Result<()> {
     write_to(std::io::stderr().lock(), text, true, false)
 }
 
+/// Validates a jump target for `cd "$(...)"` (`goto` and `ui`).
+///
+/// Refuses relative paths (violating `SECURITY.md`'s absolute-path
+/// invariant), non-UTF-8 paths, and paths with control/invisible characters —
+/// never escaping them, because an escaped path would be a wrong path.
+pub fn require_jump_path(path: &Path) -> Result<&str> {
+    let Some(rendered) = path.to_str() else {
+        return Err(Error::NonUtf8Path(path.to_path_buf()));
+    };
+    if !path.is_absolute() {
+        return Err(Error::RelativePath {
+            kind: "jump target",
+            value: rendered.to_owned(),
+        });
+    }
+    if sanitize::contains_dangerous(rendered) {
+        return Err(Error::UnsafePath(rendered.to_owned()));
+    }
+    Ok(rendered)
+}
+
+/// Prints a validated jump target line for `cd "$(...)"`.
+pub fn print_jump_path(path: &Path) -> Result<()> {
+    print_line(require_jump_path(path)?)
+}
+
 /// The terminal's width in columns, or `None` when stdout is not a tty (or the
 /// size cannot be determined). Piped output is never truncated, so it stays
 /// complete for scripts.
@@ -213,80 +239,108 @@ fn bash_zsh_script(
     // `[general] hooks`: after every jump's `cd`, the profile step runs in
     // this shell. Omitted entirely unless the switch was on at init time.
     let enter = if hooks.enter {
-        format!("\n  eval \"$(command overdosecd enter {shell_word} \"$target\")\"")
+        format!("\n  eval \"$(command overdosecd enter {shell_word} -- \"$target\")\"")
     } else {
         String::new()
     };
     format!(
         r#"# overdosecd shell integration (bash / zsh)
 ocd() {{
-  local target
+  local target track=""
+
+  # Optional leading --no-track applies to jumps and the picker.
+  if [ "$#" -gt 0 ] && [ "$1" = "--no-track" ]; then
+    track="--no-track"
+    shift
+  fi
 
   # Bare `ocd`, `ocd ui`, and `ocd --ui` open the picker and jump to whatever
   # Enter chose. The picker draws in the terminal, so stdout carries only the
   # selected path.
   if [ "$#" -eq 0 ]; then
-    target="$(command overdosecd ui)" || return 1
-    builtin cd "$target" || return 1{enter}
+    target="$(command overdosecd ui ${{track:+"$track"}})" || return 1
+    builtin cd -- "$target" || return 1{enter}
     return 0
   fi
 
-  case "$1" in
-    --cmd)
-      # Terminal-command mode: run the CLI, never a picker, never a cd.
-      shift
-      if [ "$#" -eq 0 ]; then
-        command overdosecd --help
-        return $?
-      fi
-      case "$1" in
-        {commands})
-          command overdosecd "$@"
-          ;;
-        *)
-          command overdosecd goto -- "$@"
-          ;;
-      esac
-      return $?
-      ;;
-    ui|--ui)
-      shift
-      target="$(command overdosecd ui "$@")" || return 1
-      builtin cd "$target" || return 1{enter}
-      ;;
-    {commands})
-      command overdosecd "$@"
-      ;;
-    *)
-      # A jump query: jump when the index is confident, otherwise open the
-      # picker with the query typed in. Scripts (no stdin tty) keep plain
-      # `goto` and its messages.
-      if [ -t 0 ]; then
-        if target="$(command overdosecd goto --confident -- "$@" 2>/dev/null)"; then
-          builtin cd "$target" || return 1{enter}
-          return 0
+  # `ocd -` (and `ocd --no-track -`) jumps straight to the previous project;
+  # surface its error directly instead of falling back to the picker with `-`.
+  if [ "$#" -eq 1 ] && [ "$1" = "-" ]; then
+    target="$(command overdosecd goto ${{track:+"$track"}} -- -)" || return 1
+    builtin cd -- "$target" || return 1{enter}
+    return 0
+  fi
+
+  if [ -z "$track" ]; then
+    case "$1" in
+      --cmd)
+        # Terminal-command mode: run the CLI, never a picker, never a cd.
+        shift
+        if [ "$#" -eq 0 ]; then
+          command overdosecd --help
+          return $?
         fi
-        target="$(command overdosecd ui --query="$*")" || return 1
-        builtin cd "$target" || return 1{enter}
-      else
-        target="$(command overdosecd goto -- "$@")" || return 1
-        builtin cd "$target" || return 1{enter}
-      fi
-      ;;
-  esac
+        case "$1" in
+          {commands})
+            command overdosecd "$@"
+            ;;
+          *)
+            command overdosecd goto -- "$@"
+            ;;
+        esac
+        return $?
+        ;;
+      ui|--ui)
+        shift
+        target="$(command overdosecd ui "$@")" || return 1
+        builtin cd -- "$target" || return 1{enter}
+        return 0
+        ;;
+      {commands})
+        command overdosecd "$@"
+        return $?
+        ;;
+    esac
+  else
+    case "$1" in
+      ui|--ui)
+        shift
+        target="$(command overdosecd ui "$track" "$@")" || return 1
+        builtin cd -- "$target" || return 1{enter}
+        return 0
+        ;;
+    esac
+  fi
+
+  # A jump query: jump when the index is confident, otherwise open the
+  # picker with the query typed in. Scripts (no stdin tty) keep plain
+  # `goto` and its messages.
+  if [ -t 0 ]; then
+    if target="$(command overdosecd goto --confident ${{track:+"$track"}} -- "$@" 2>/dev/null)"; then
+      builtin cd -- "$target" || return 1{enter}
+      return 0
+    fi
+    target="$(IFS=' '; command overdosecd ui ${{track:+"$track"}} --query="$*")" || return 1
+    builtin cd -- "$target" || return 1{enter}
+    return 0
+  else
+    target="$(command overdosecd goto ${{track:+"$track"}} -- "$@")" || return 1
+    builtin cd -- "$target" || return 1{enter}
+    return 0
+  fi
 }}
 {hook}{completion}"#
     )
 }
 
 /// Bash completion for `ocd`: subcommands and jump queries on the first word,
-/// `--cmd` and `--no-track` for flags, subcommands after `--cmd`, and
-/// `overdosecd complete` for everything else.
+/// leading `--cmd` and `--no-track` flags, subcommands after `--cmd`, picker
+/// or queries after `--no-track`, and `overdosecd complete` for everything else.
 const BASH_COMPLETION: &str = r#"
 # Jump-query completion: subcommands for the first word, then names, aliases,
 # and tags from `overdosecd complete`.
 _ocd() {
-  local current candidate
+  local current candidate start=1 repo prefix line_prefix
   current="${COMP_WORDS[COMP_CWORD]}"
   COMPREPLY=()
 
@@ -297,18 +351,61 @@ _ocd() {
     return
   fi
 
-  case "$current" in
-    -*)
-      COMPREPLY=($(compgen -W "--cmd --no-track" -- "$current"))
-      return
-      ;;
-  esac
+  if [ "${COMP_WORDS[1]}" = "--no-track" ]; then
+    start=2
+  fi
+
+  # Default COMP_WORDBREAKS splits `repo:branch` on `:`, so `ocd repo:<TAB>`
+  # arrives as `(ocd repo :)` and `ocd repo:fi<TAB>` as `(ocd repo : fi)`.
+  # Readline inserts only the part after `:`, so strip `${repo}:` from replies.
+  if [ "${COMP_WORDS[start + 1]}" = ":" ] && { [ "$COMP_CWORD" -eq $((start + 1)) ] || [ "$COMP_CWORD" -eq $((start + 2)) ]; }; then
+    repo="${COMP_WORDS[start]}"
+    if [ "$COMP_CWORD" -eq $((start + 1)) ]; then
+      prefix="${repo}:"
+    else
+      prefix="${repo}:${current}"
+    fi
+    line_prefix="${COMP_LINE:0:COMP_POINT}"
+    case "$line_prefix" in
+      *"${prefix}")
+        while IFS= read -r candidate; do
+          case "$candidate" in
+            "${repo}:"*)
+              COMPREPLY+=("${candidate#"${repo}:"}")
+              ;;
+          esac
+        done < <(command overdosecd complete -- "$prefix")
+        return
+        ;;
+    esac
+  fi
+
+  if [ "${COMP_WORDS[1]}" = "--no-track" ] && [ "$COMP_CWORD" -eq 2 ]; then
+    case "$current" in
+      -*)
+        COMPREPLY=($(compgen -W "--ui" -- "$current"))
+        ;;
+      *)
+        COMPREPLY=($(compgen -W "ui" -- "$current"))
+        while IFS= read -r candidate; do
+          COMPREPLY+=("$candidate")
+        done < <(command overdosecd complete -- "$current")
+        ;;
+    esac
+    return
+  fi
 
   if [ "$COMP_CWORD" -eq 1 ]; then
+    case "$current" in
+      -*)
+        COMPREPLY=($(compgen -W "--cmd --no-track" -- "$current"))
+        return
+        ;;
+    esac
     COMPREPLY=($(compgen -W "%COMMANDS%" -- "$current"))
     while IFS= read -r candidate; do
       COMPREPLY+=("$candidate")
-    done < <(command overdosecd complete "$current")
+    done < <(command overdosecd complete -- "$current")
   fi
 }
 complete -F _ocd ocd
@@ -332,11 +429,22 @@ _ocd() {
     if (( CURRENT == 3 )); then
       candidates+=(%COMMANDS%)
     fi
-  elif [[ "$current" == -* ]]; then
-    candidates=(--cmd --no-track)
+  elif [[ "${words[2]}" == "--no-track" ]]; then
+    if (( CURRENT == 3 )); then
+      if [[ "$current" == -* ]]; then
+        candidates=(--ui)
+      else
+        candidates+=(ui)
+        candidates+=(${(f)"$(command overdosecd complete -- "$current")"})
+      fi
+    fi
   elif (( CURRENT == 2 )); then
-    candidates+=(%COMMANDS%)
-    candidates+=(${(f)"$(command overdosecd complete "$current")"})
+    if [[ "$current" == -* ]]; then
+      candidates=(--cmd --no-track)
+    else
+      candidates+=(%COMMANDS%)
+      candidates+=(${(f)"$(command overdosecd complete -- "$current")"})
+    fi
   fi
 
   compadd -a candidates
@@ -353,67 +461,100 @@ fn fish_script(commands: &[String], hooks: HookSettings) -> String {
     // `[general] hooks`: after every jump's `cd`, the profile is sourced into
     // this shell. Omitted entirely unless the switch was on at init time.
     let enter = if hooks.enter {
-        "\n        command overdosecd enter fish $target | source"
+        "\n        command overdosecd enter fish -- $target | source"
     } else {
         ""
     };
     format!(
         r#"# overdosecd shell integration (fish)
 function ocd
+    # Optional leading --no-track applies to jumps and the picker.
+    set -l track
+    if test (count $argv) -gt 0; and test "$argv[1]" = "--no-track"
+        set track --no-track
+        set argv $argv[2..-1]
+    end
+
     # Bare `ocd`, `ocd ui`, and `ocd --ui` open the picker and jump to whatever
     # Enter chose. The picker draws in the terminal, so stdout carries only the
     # selected path.
     if test (count $argv) -eq 0
-        set -l target (command overdosecd ui)
+        set -l target (command overdosecd ui $track)
         or return 1
-        builtin cd $target
+        builtin cd -- $target
         or return 1{enter}
         return 0
     end
 
-    switch $argv[1]
-        case --cmd
-            # Terminal-command mode: run the CLI, never a picker, never a cd.
-            set -l cmd $argv[2..-1]
-            if test (count $cmd) -eq 0
-                command overdosecd --help
-                return $status
-            end
-            switch $cmd[1]
-                case {commands}
-                    command overdosecd $cmd
-                case '*'
-                    command overdosecd goto -- $cmd
-            end
-            return $status
-        case ui --ui
-            set -l target (command overdosecd ui $argv[2..-1])
-            or return 1
-            builtin cd $target
-            or return 1{enter}
-        case {commands}
-            command overdosecd $argv
-        case '*'
-            # A jump query: jump when the index is confident, otherwise open
-            # the picker with the query typed in; scripts (no tty on stdin)
-            # keep plain `goto`.
-            if isatty stdin
-                set -l target (command overdosecd goto --confident -- $argv 2>/dev/null)
-                if test $status -eq 0
-                    builtin cd $target
-                    or return 1{enter}
-                    return 0
+    # `ocd -` (and `ocd --no-track -`) jumps straight to the previous project;
+    # surface its error directly instead of falling back to the picker with `-`.
+    if test (count $argv) -eq 1; and test "$argv[1]" = "-"
+        set -l target (command overdosecd goto $track -- -)
+        or return 1
+        builtin cd -- $target
+        or return 1{enter}
+        return 0
+    end
+
+    if test (count $track) -eq 0
+        switch $argv[1]
+            case --cmd
+                # Terminal-command mode: run the CLI, never a picker, never a cd.
+                set -l cmd $argv[2..-1]
+                if test (count $cmd) -eq 0
+                    command overdosecd --help
+                    return $status
                 end
-                set target (command overdosecd ui --query="$argv")
+                switch $cmd[1]
+                    case {commands}
+                        command overdosecd $cmd
+                    case '*'
+                        command overdosecd goto -- $cmd
+                end
+                return $status
+            case ui --ui
+                set -l target (command overdosecd ui $argv[2..-1])
                 or return 1
-                builtin cd $target
+                builtin cd -- $target
                 or return 1{enter}
-            else
-                set -l target (command overdosecd goto -- $argv)
+                return 0
+            case {commands}
+                command overdosecd $argv
+                return $status
+        end
+    else
+        switch $argv[1]
+            case ui --ui
+                set -l target (command overdosecd ui $track $argv[2..-1])
                 or return 1
-                builtin cd $target
+                builtin cd -- $target
                 or return 1{enter}
-            end
+                return 0
+        end
+    end
+
+    # A jump query: jump when the index is confident, otherwise open
+    # the picker with the query typed in; scripts (no tty on stdin)
+    # keep plain `goto`.
+    if isatty stdin
+        set -l target (command overdosecd goto --confident $track -- $argv 2>/dev/null)
+        if test $status -eq 0
+            builtin cd -- $target
+            or return 1{enter}
+            return 0
+        end
+        set -l query (string join ' ' -- $argv)
+        set target (command overdosecd ui $track --query="$query")
+        or return 1
+        builtin cd -- $target
+        or return 1{enter}
+        return 0
+    else
+        set -l target (command overdosecd goto $track -- $argv)
+        or return 1
+        builtin cd -- $target
+        or return 1{enter}
+        return 0
     end
 end
 {hook}{completion}"#
@@ -426,9 +567,12 @@ const FISH_COMPLETION: &str = r#"
 # Jump-query completion: subcommands for the first word, then names, aliases,
 # and tags from `overdosecd complete`.
 complete -c ocd -f -n 'test (count (commandline -opc)) -eq 1' -a '%COMMANDS% --cmd'
-complete -c ocd -f -n 'test (count (commandline -opc)) -eq 1; and not string match -q -- "-*" (commandline -ct)' -a '(command overdosecd complete (commandline -ct))'
+complete -c ocd -f -n 'test (count (commandline -opc)) -eq 1; and not string match -q -- "-*" (commandline -ct)' -a '(command overdosecd complete -- (commandline -ct))'
 complete -c ocd -f -n 'set -l opc (commandline -opc); test (count $opc) -eq 1; and string match -q -- "-*" (commandline -ct)' -a '--cmd --no-track'
 complete -c ocd -f -n 'set -l opc (commandline -opc); test (count $opc) -eq 2; and test $opc[2] = --cmd' -a '%COMMANDS%'
+complete -c ocd -f -n 'set -l opc (commandline -opc); test (count $opc) -eq 2; and test $opc[2] = --no-track; and string match -q -- "-*" (commandline -ct)' -a '--ui'
+complete -c ocd -f -n 'set -l opc (commandline -opc); test (count $opc) -eq 2; and test $opc[2] = --no-track; and not string match -q -- "-*" (commandline -ct)' -a 'ui'
+complete -c ocd -f -n 'set -l opc (commandline -opc); test (count $opc) -eq 2; and test $opc[2] = --no-track; and not string match -q -- "-*" (commandline -ct)' -a '(command overdosecd complete -- (commandline -ct))'
 "#;
 
 /// Replaces a home prefix with `~` for display, escaping anything a terminal
@@ -883,9 +1027,9 @@ pub(crate) fn plural<'a>(count: usize, singular: &'a str, plural: &'a str) -> &'
     if count == 1 { singular } else { plural }
 }
 
-/// Renders timestamps as one relative-time line, oldest first; empty when
-/// there is nothing to show. Shared by `info`'s history row and the picker's
-/// details pane.
+/// Renders timestamps as one relative-time line, preserving slice order
+/// (newest first from `recent_uses`); empty when there is nothing to show.
+/// Shared by `info`'s history row and the picker's details pane.
 pub(crate) fn format_times(times: &[DateTime<Utc>], now: DateTime<Utc>) -> String {
     times
         .iter()
@@ -984,6 +1128,23 @@ pub fn format_doctor(
                 "  - {} {} is mode {mode:04o} (expected 0600)\n",
                 role(Role::Bad, "permissions:"),
                 shorten_home(path, home)
+            )),
+            Issue::VisitsPermissions { path, mode } => out.push_str(&format!(
+                "  - {} {} is mode {mode:04o} (expected 0600)\n",
+                role(Role::Bad, "permissions:"),
+                shorten_home(path, home)
+            )),
+            Issue::RelativePath { name, path } => out.push_str(&format!(
+                "  - {} `{}` -> {} (stored path must be absolute)\n",
+                role(Role::Bad, "relative path:"),
+                sanitize::text(name),
+                shorten_home(path, home)
+            )),
+            Issue::InvalidEnvKey { project, key } => out.push_str(&format!(
+                "  - {} project {} has invalid profile env key {} (must be a shell identifier)\n",
+                role(Role::Bad, "profile:"),
+                sanitize::quoted(project),
+                sanitize::quoted(key)
             )),
             Issue::DataDirNotWritable(path) => out.push_str(&format!(
                 "  - {} data directory {} is not writable\n",
@@ -1109,12 +1270,20 @@ mod tests {
                 shell,
                 HookSettings {
                     record: true,
+                    enter: true,
                     ..HookSettings::default()
                 },
             );
-            assert!(script.contains("goto --confident -- \"$@\""));
-            assert!(script.contains("ui --query=\"$*\""));
-            assert!(script.contains("goto -- \"$@\""));
+            assert!(script.contains("goto --confident ${track:+\"$track\"} -- \"$@\""));
+            assert!(
+                script
+                    .contains("IFS=' '; command overdosecd ui ${track:+\"$track\"} --query=\"$*\"")
+            );
+            assert!(script.contains("goto ${track:+\"$track\"} -- \"$@\""));
+            assert!(script.contains("builtin cd -- \"$target\" || return 1"));
+            let word = if shell == Shell::Bash { "bash" } else { "zsh" };
+            assert!(script.contains(&format!("enter {word} -- \"$target\"")));
+            assert!(script.contains("complete -- \"$current\""));
             assert!(script.contains("builtin cd \"$@\" || return"));
             assert!(script.contains("command overdosecd hook\n  return 0"));
         }
@@ -1123,12 +1292,17 @@ mod tests {
             Shell::Fish,
             HookSettings {
                 record: true,
+                enter: true,
                 ..HookSettings::default()
             },
         );
-        assert!(fish.contains("goto --confident -- $argv"));
-        assert!(fish.contains("ui --query=\"$argv\""));
-        assert!(fish.contains("goto -- $argv"));
+        assert!(fish.contains("goto --confident $track -- $argv"));
+        assert!(fish.contains("string join ' ' -- $argv"));
+        assert!(fish.contains("ui $track --query=\"$query\""));
+        assert!(fish.contains("goto $track -- $argv"));
+        assert!(fish.contains("builtin cd -- $target"));
+        assert!(fish.contains("enter fish -- $target | source"));
+        assert!(fish.contains("complete -- (commandline -ct)"));
         assert!(fish.contains("command overdosecd hook\n    return 0"));
     }
 
@@ -1162,7 +1336,7 @@ mod tests {
             "the jump path asks for a confident match"
         );
         assert!(
-            zsh.contains("command overdosecd ui --query"),
+            zsh.contains("command overdosecd ui ${track:+\"$track\"} --query"),
             "a miss falls back to the picker with the query"
         );
         assert!(
@@ -1183,8 +1357,8 @@ mod tests {
     fn init_scripts_install_the_hook_only_when_asked() {
         no_color();
         let jump = |shell| match shell {
-            Shell::Fish => "builtin cd $target",
-            _ => "builtin cd \"$target\"",
+            Shell::Fish => "builtin cd -- $target",
+            _ => "builtin cd -- \"$target\"",
         };
         for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
             let plain = init_script(shell, HookSettings::default());
@@ -1298,6 +1472,62 @@ mod tests {
         let fish = init_script(Shell::Fish, HookSettings::default());
         assert!(fish.contains("complete -c ocd"));
         assert!(fish.contains("command overdosecd complete"));
+    }
+
+    #[test]
+    fn init_scripts_handle_previous_project_dash_and_bash_colon_completion() {
+        no_color();
+        for shell in [Shell::Bash, Shell::Zsh] {
+            let plain = init_script(shell, HookSettings::default());
+            assert!(
+                plain.contains(r#"if [ "$#" -eq 1 ] && [ "$1" = "-" ]; then"#),
+                "{shell:?} missing dash branch:\n{plain}"
+            );
+            assert!(
+                plain.contains(r#"target="$(command overdosecd goto ${track:+"$track"} -- -)""#),
+                "{shell:?} missing goto - call:\n{plain}"
+            );
+            let with_enter = init_script(
+                shell,
+                HookSettings {
+                    record: false,
+                    hint: false,
+                    enter: true,
+                },
+            );
+            assert_eq!(
+                with_enter.matches("command overdosecd enter").count(),
+                7,
+                "{shell:?} should attach enter to every jump branch"
+            );
+        }
+
+        let fish_plain = init_script(Shell::Fish, HookSettings::default());
+        assert!(
+            fish_plain.contains(r#"if test (count $argv) -eq 1; and test "$argv[1]" = "-""#),
+            "fish missing dash branch:\n{fish_plain}"
+        );
+        assert!(
+            fish_plain.contains("command overdosecd goto $track -- -"),
+            "fish missing goto - call:\n{fish_plain}"
+        );
+        let fish_enter = init_script(
+            Shell::Fish,
+            HookSettings {
+                record: false,
+                hint: false,
+                enter: true,
+            },
+        );
+        assert_eq!(
+            fish_enter.matches("command overdosecd enter fish").count(),
+            7,
+            "fish should attach enter to every jump branch"
+        );
+
+        let bash = init_script(Shell::Bash, HookSettings::default());
+        assert!(bash.contains(r#"line_prefix="${COMP_LINE:0:COMP_POINT}""#));
+        assert!(bash.contains(r#"COMPREPLY+=("${candidate#"${repo}:"}")"#));
     }
 
     #[test]
@@ -1691,5 +1921,69 @@ mod tests {
         ] {
             assert!(guard(bad, false).is_err(), "{bad:?} must be refused");
         }
+    }
+
+    #[test]
+    fn print_jump_path_refuses_relative_non_utf8_and_dangerous_paths() {
+        assert!(matches!(
+            print_jump_path(Path::new("..")),
+            Err(Error::RelativePath { .. })
+        ));
+        assert!(matches!(
+            print_jump_path(Path::new("-")),
+            Err(Error::RelativePath { .. })
+        ));
+        assert!(matches!(
+            print_jump_path(Path::new("/tmp/bad\u{1b}[31m")),
+            Err(Error::UnsafePath(_))
+        ));
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let raw = Path::new(OsStr::from_bytes(b"/tmp/\xff"));
+            assert!(matches!(print_jump_path(raw), Err(Error::NonUtf8Path(_))));
+        }
+    }
+
+    #[test]
+    fn format_doctor_renders_relative_visits_and_invalid_env_key_issues() {
+        no_color();
+        let report = Report {
+            issues: vec![
+                Issue::RelativePath {
+                    name: "rel".to_owned(),
+                    path: PathBuf::from(".."),
+                },
+                Issue::VisitsPermissions {
+                    path: PathBuf::from("/data/hook-visits.lock"),
+                    mode: 0o644,
+                },
+                Issue::InvalidEnvKey {
+                    project: "app".to_owned(),
+                    key: "BAD NAME".to_owned(),
+                },
+            ],
+        };
+        let rendered = format_doctor(
+            &report,
+            Path::new("/data/projects.db"),
+            1,
+            None,
+            &config::Status::Defaults { path: None },
+            "sqlite (schema v3)",
+        );
+        assert!(
+            rendered.contains("relative path: `rel` -> .."),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("permissions: /data/hook-visits.lock is mode 0644"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("invalid profile env key \"BAD NAME\""),
+            "{rendered}"
+        );
     }
 }

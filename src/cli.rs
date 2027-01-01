@@ -55,10 +55,11 @@ pub enum Command {
     /// Open the interactive picker and print the selected path (used by `ocd`)
     Ui(UiArgs),
 
-    /// Show details for a project
+    /// Show details for a project (defaults to the indexed project containing
+    /// the current directory)
     Info {
         /// Project name, alias, tag, or multi-word query
-        #[arg(required = true, value_name = "QUERY")]
+        #[arg(value_name = "QUERY")]
         query: Vec<String>,
     },
 
@@ -317,6 +318,14 @@ pub struct ListArgs {
     #[arg(long = "type", value_enum, value_name = "TYPE")]
     pub kind: Option<Kind>,
 
+    /// Only list projects carrying this tag (repeatable: every tag must match)
+    #[arg(long, value_name = "TAG")]
+    pub tag: Vec<String>,
+
+    /// Only list pinned projects
+    #[arg(long)]
+    pub pinned: bool,
+
     /// Only list projects jumped to since WHEN: a duration (7d, 48h, 2w) or a
     /// date (2026-09-01)
     #[arg(long, value_name = "WHEN")]
@@ -423,7 +432,7 @@ pub struct ScanArgs {
     pub dry_run: bool,
 
     /// Override `[discovery] max_depth` for this run
-    #[arg(long, value_name = "N")]
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..))]
     pub max_depth: Option<u16>,
 }
 
@@ -458,5 +467,56 @@ mod tests {
                 "`{bad}` must be refused by --min-score"
             );
         }
+    }
+
+    #[test]
+    fn scan_max_depth_rejects_zero() {
+        assert!(Cli::try_parse_from(["overdosecd", "scan", "--home", "--max-depth", "0"]).is_err());
+        assert!(Cli::try_parse_from(["overdosecd", "scan", "--home", "--max-depth", "1"]).is_ok());
+    }
+
+    #[test]
+    fn goto_dash_list_filters_and_bare_info_parse() {
+        let goto = Cli::try_parse_from(["overdosecd", "goto", "-"]).expect("goto -");
+        assert!(matches!(
+            goto.command,
+            Command::Goto {
+                query,
+                no_track: false,
+                ..
+            } if query == ["-"]
+        ));
+
+        let goto_no_track = Cli::try_parse_from(["overdosecd", "goto", "--no-track", "-"])
+            .expect("goto --no-track -");
+        assert!(matches!(
+            goto_no_track.command,
+            Command::Goto {
+                query,
+                no_track: true,
+                ..
+            } if query == ["-"]
+        ));
+
+        let list = Cli::try_parse_from([
+            "overdosecd",
+            "list",
+            "--tag",
+            "rust",
+            "--tag",
+            "cli",
+            "--pinned",
+        ])
+        .expect("list filters");
+        assert!(matches!(
+            list.command,
+            Command::List(args) if args.tag == ["rust", "cli"] && args.pinned
+        ));
+
+        let info = Cli::try_parse_from(["overdosecd", "info"]).expect("bare info");
+        assert!(matches!(
+            info.command,
+            Command::Info { query } if query.is_empty()
+        ));
     }
 }

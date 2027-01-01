@@ -34,7 +34,7 @@ use ratatui::{Terminal, TerminalOptions, Viewport};
 
 use crate::config::{ColorMode, MouseMode, Ui};
 use crate::discovery::{self, Dir};
-use crate::doctor::{self, Issue, Repair};
+use crate::doctor::{self, Issue, PreparedRepair, Repair};
 use crate::error::{Error, Result};
 use crate::git;
 use crate::matcher::MatcherConfig;
@@ -138,15 +138,9 @@ pub fn run(
 
     // Like `goto`: the jump itself must never fail because of bookkeeping, so
     // print the path first and degrade recording failures to a warning. And
-    // like `goto`, the line is captured by `cd "$(…)`": a dangerous path is
-    // refused, never escaped, and a lossy rendering is not a path.
-    let Some(rendered) = path.to_str() else {
-        return Err(Error::NonUtf8Path(path.clone()));
-    };
-    if sanitize::contains_dangerous(rendered) {
-        return Err(Error::UnsafePath(sanitize::text(rendered)));
-    }
-    output::print_line(rendered)?;
+    // like `goto`, the line is captured by `cd "$(…)"`: a relative,
+    // non-UTF-8, or dangerous path is refused, never escaped.
+    output::print_jump_path(&path)?;
     if let Some(id) = record
         && !options.no_track
         && let Err(err) = store.record_use(&id, Utc::now())
@@ -383,7 +377,7 @@ fn apply(
             Ok(None)
         }
         RunAction::Remove { ids } => {
-            remove(store, picker, &ids);
+            remove(store, context, picker, &ids);
             Ok(None)
         }
         RunAction::Rename { id, name, force } => {
@@ -392,15 +386,19 @@ fn apply(
         }
         RunAction::Term {
             kind,
-            id,
+            ids,
             value,
             add,
         } => {
-            set_term(store, picker, kind, &id, &value, add);
+            set_term(store, picker, kind, &ids, &value, add);
+            Ok(None)
+        }
+        RunAction::AddNote { id, text } => {
+            add_note(store, picker, &id, &text);
             Ok(None)
         }
         RunAction::Repath { id, path } => {
-            repath(store, picker, &id, &path, home);
+            repath(store, context, picker, &id, &path, home);
             Ok(None)
         }
         RunAction::Health => {
@@ -414,8 +412,11 @@ fn apply(
     }
 }
 
-/// The "vanished target" status for a jump, if the directory is gone.
+/// The "refused relative" or "vanished target" status for a jump, if invalid.
 fn missing_target(path: &Path, home: Option<&Path>) -> Option<String> {
+    if !path.is_absolute() {
+        return Some(format!("refusing relative path: {}", sanitize::path(path)));
+    }
     if path.exists() {
         return None;
     }
@@ -464,11 +465,13 @@ fn pin(store: &SqliteStore, picker: &mut Picker, ids: &[String], pinned: bool) {
     }
 }
 
-/// Removes every id in one update.
-fn remove(store: &SqliteStore, picker: &mut Picker, ids: &[String]) {
-    let repairs: Vec<Repair> = ids
+/// Removes every id in one update. When invoked from Health view, refreshes
+/// the issue rows so deleted stale entries do not remain visible.
+fn remove(store: &SqliteStore, context: &Context, picker: &mut Picker, ids: &[String]) {
+    let in_health = picker.mode() == picker::Mode::Health;
+    let repairs: Vec<PreparedRepair> = ids
         .iter()
-        .map(|id| Repair::Remove { id: id.clone() })
+        .map(|id| PreparedRepair::Remove { id: id.clone() })
         .collect();
     let result = store.update(move |projects| Ok(doctor::apply_repairs(projects, &repairs)));
 
@@ -484,6 +487,9 @@ fn remove(store: &SqliteStore, picker: &mut Picker, ids: &[String]) {
             // A failed reload already put the store error in the status; a
             // success message must not overwrite it.
             if reload(store, picker, None) {
+                if in_health {
+                    picker.set_issues(health_rows(context, picker));
+                }
                 picker.set_status(message, false);
             }
         }
@@ -505,6 +511,10 @@ fn rename(store: &SqliteStore, picker: &mut Picker, id: String, name: String, fo
     let confirmed_id = id.clone();
     let target_name = name.clone();
     let result = store.update(move |projects| {
+        if !projects.iter().any(|project| project.id == id) {
+            return Err(Error::NoLongerIndexed(target_name));
+        }
+
         let collision = projects
             .iter()
             .find(|project| project.id != id && project.name.eq_ignore_ascii_case(&target_name));
@@ -538,12 +548,12 @@ fn rename(store: &SqliteStore, picker: &mut Picker, id: String, name: String, fo
     }
 }
 
-/// Adds or removes an alias / tag on one project.
+/// Adds or removes an alias / tag across one or more projects in one update.
 fn set_term(
     store: &SqliteStore,
     picker: &mut Picker,
     kind: TermKind,
-    id: &str,
+    ids: &[String],
     value: &str,
     add: bool,
 ) {
@@ -555,19 +565,81 @@ fn set_term(
         }
     };
 
+    if ids.len() == 1 {
+        let id = ids[0].clone();
+        let label = picker.name_of(&id);
+        let result = store.update(move |projects| {
+            let project = project::revalidate(projects, &id, label)?;
+            project::set_term(project, kind, &value, add)
+        });
+        match result {
+            Ok(message) => {
+                // Close the prompt even when the reload fails: a second Enter
+                // must not re-send a mutation that already happened.
+                picker.set_mode(picker::Mode::Search);
+                if reload(store, picker, None) {
+                    picker.set_status(message, false);
+                }
+            }
+            Err(err) => picker.set_status(error_status(&err), true),
+        }
+        return;
+    }
+
+    let result = store.update(|projects| {
+        let mut applied = 0;
+        for id in ids {
+            let Some(project) = projects.iter_mut().find(|project| project.id == *id) else {
+                continue;
+            };
+            if project::apply_term(project, kind, &value, add) == project::TermChange::Changed {
+                applied += 1;
+            }
+        }
+        Ok(applied)
+    });
+
+    match result {
+        Ok(applied) => {
+            let verb = if add {
+                format!("added {} `{value}` to", kind.label())
+            } else {
+                format!("removed {} `{value}` from", kind.label())
+            };
+            let message = batch_message(&verb, applied, ids, "");
+            picker.set_mode(picker::Mode::Search);
+            if reload(store, picker, None) {
+                picker.set_status(message, !add && applied == 0);
+            }
+        }
+        Err(err) => picker.set_status(error_status(&err), true),
+    }
+}
+
+/// Appends a single-line note to one project, closing the prompt on success
+/// and reloading so the detail pane reflects the new note right away.
+fn add_note(store: &SqliteStore, picker: &mut Picker, id: &str, text: &str) {
+    let text = match project::sanitize_value("note", text) {
+        Ok(text) => text,
+        Err(err) => {
+            picker.set_status(error_status(&err), true);
+            return;
+        }
+    };
+
+    let target_id = id.to_owned();
     let label = picker.name_of(id);
-    let id = id.to_owned();
     let result = store.update(move |projects| {
-        let project = project::revalidate(projects, &id, label)?;
-        project::set_term(project, kind, &value, add)
+        let project = project::revalidate(projects, &target_id, label)?;
+        Ok(project::add_note(project, text))
     });
 
     match result {
         Ok(message) => {
-            // Close the prompt even when the reload fails: a second Enter
-            // must not re-send a mutation that already happened.
+            // Close the prompt immediately so a second Enter cannot append a
+            // duplicate note if reloading fails.
             picker.set_mode(picker::Mode::Search);
-            if reload(store, picker, None) {
+            if reload(store, picker, Some(id)) {
                 picker.set_status(message, false);
             }
         }
@@ -575,8 +647,16 @@ fn set_term(
     }
 }
 
-/// Moves a stale project to a validated new path.
-fn repath(store: &SqliteStore, picker: &mut Picker, id: &str, raw: &str, home: Option<&Path>) {
+/// Moves a stale project to a validated new path, detecting git/kind metadata
+/// outside the store lock, closing the prompt, and refreshing Health rows.
+fn repath(
+    store: &SqliteStore,
+    context: &Context,
+    picker: &mut Picker,
+    id: &str,
+    raw: &str,
+    home: Option<&Path>,
+) {
     // Borrow the list for the validation only; a `to_vec()` deep-cloned every
     // project just to look at one id.
     let validated = doctor::validate_target(picker.projects(), id, raw, home);
@@ -588,34 +668,44 @@ fn repath(store: &SqliteStore, picker: &mut Picker, id: &str, raw: &str, home: O
         }
     };
 
-    let target = Repair::Relocate {
+    let prepared = doctor::prepare_repairs(&[Repair::Relocate {
         id: id.to_owned(),
         path: path.clone(),
-    };
-    let result = store.update(move |projects| Ok(doctor::apply_repairs(projects, &[target])));
+    }]);
+    let result = store.update(move |projects| Ok(doctor::apply_repairs(projects, &prepared)));
 
     match result {
         Ok(1) => {
-            picker.set_status(
-                format!("relocated to {}", output::shorten_home(&path, home)),
-                false,
-            );
-            reload(store, picker, Some(id));
+            // Close the prompt immediately so a second Enter cannot re-submit
+            // even if reload fails.
+            picker.set_mode(picker::Mode::Health);
+            if reload(store, picker, Some(id)) {
+                picker.set_issues(health_rows(context, picker));
+                picker.set_status(
+                    format!("relocated to {}", output::shorten_home(&path, home)),
+                    false,
+                );
+            }
         }
         Ok(_) => picker.set_status("that project is no longer indexed", true),
         Err(err) => picker.set_status(error_status(&err), true),
     }
 }
 
-/// Runs the read-only doctor checks and shows them as a list.
-fn health(context: &Context, picker: &mut Picker) {
+/// Runs the read-only doctor checks and returns rows for the Health view.
+fn health_rows(context: &Context, picker: &Picker) -> Vec<IssueRow> {
     let home = project::home_dir();
     let issues = doctor::inspect(context.data_dir, picker.projects());
-    let rows: Vec<IssueRow> = issues
+    issues
         .issues
         .iter()
         .map(|issue| issue_row(issue, home.as_deref()))
-        .collect();
+        .collect()
+}
+
+/// Runs the read-only doctor checks and shows them as a list.
+fn health(context: &Context, picker: &mut Picker) {
+    let rows = health_rows(context, picker);
 
     // Always replace the list, including with an empty one: a re-check after
     // a repair must not leave stale rows that `x` would act on.
@@ -670,6 +760,18 @@ fn issue_row(issue: &Issue, home: Option<&Path>) -> IssueRow {
             "home cache mode is {mode:o}, expected 600: {}",
             output::shorten_home(path, home)
         )),
+        Issue::VisitsPermissions { path, mode } => informational(format!(
+            "visit store mode is {mode:o}, expected 600: {}",
+            output::shorten_home(path, home)
+        )),
+        Issue::RelativePath { name, path } => informational(format!(
+            "relative path `{}` -> {} (must be absolute)",
+            sanitize::text(name),
+            output::shorten_home(path, home)
+        )),
+        Issue::InvalidEnvKey { project, key } => {
+            informational(format!("invalid profile env key in {project:?}: {key:?}"))
+        }
         Issue::DataDirNotWritable(path) => informational(format!(
             "the data directory is not writable: {}",
             output::shorten_home(path, home)
@@ -1104,6 +1206,12 @@ mod tests {
 
     #[test]
     fn remove_deletes_the_ids_and_reloads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let discovery = crate::config::Discovery::default();
+        let context = Context {
+            data_dir: dir.path(),
+            discovery: &discovery,
+        };
         let (store, _dir) = store_with(vec![
             project("alpha", "/x/alpha"),
             project("beta", "/x/beta"),
@@ -1113,12 +1221,40 @@ mod tests {
 
         remove(
             &store,
+            &context,
             &mut picker,
             &["alpha".to_owned(), "gamma".to_owned()],
         );
         assert_eq!(store.load().expect("load").len(), 1);
         assert_eq!(picker.projects().len(), 1);
         assert_eq!(picker.status().expect("status").text, "removed 2 projects");
+    }
+
+    #[test]
+    fn remove_in_health_refreshes_issue_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700");
+        }
+        let discovery = crate::config::Discovery::default();
+        let context = Context {
+            data_dir: dir.path(),
+            discovery: &discovery,
+        };
+        let (store, _dir) = store_with(vec![project("alpha", "/x/gone")]);
+        let mut picker = picker_with(store.load().unwrap());
+
+        health(&context, &mut picker);
+        assert_eq!(picker.issues().len(), 1);
+        remove(&store, &context, &mut picker, &["alpha".to_owned()]);
+        assert_eq!(picker.mode(), Mode::Health);
+        assert!(
+            picker.issues().is_empty(),
+            "deleted stale row must disappear from Health view"
+        );
     }
 
     #[test]
@@ -1165,7 +1301,14 @@ mod tests {
         let mut picker = picker_with(store.load().unwrap());
         picker.set_mode(Mode::Prompt);
 
-        set_term(&store, &mut picker, TermKind::Alias, "alpha", "a", true);
+        set_term(
+            &store,
+            &mut picker,
+            TermKind::Alias,
+            &["alpha".to_owned()],
+            "a",
+            true,
+        );
         assert_eq!(
             picker.status().expect("status").text,
             "added alias `a` to `alpha`"
@@ -1177,7 +1320,14 @@ mod tests {
         );
         assert_eq!(store.load().expect("load")[0].aliases, vec!["a".to_owned()]);
 
-        set_term(&store, &mut picker, TermKind::Alias, "alpha", "a", true);
+        set_term(
+            &store,
+            &mut picker,
+            TermKind::Alias,
+            &["alpha".to_owned()],
+            "a",
+            true,
+        );
         assert!(
             picker
                 .status()
@@ -1186,33 +1336,154 @@ mod tests {
                 .contains("is already set")
         );
 
-        set_term(&store, &mut picker, TermKind::Tag, "alpha", "rust", true);
-        set_term(&store, &mut picker, TermKind::Tag, "alpha", "rust", false);
+        set_term(
+            &store,
+            &mut picker,
+            TermKind::Tag,
+            &["alpha".to_owned()],
+            "rust",
+            true,
+        );
+        set_term(
+            &store,
+            &mut picker,
+            TermKind::Tag,
+            &["alpha".to_owned()],
+            "rust",
+            false,
+        );
         assert!(store.load().expect("load")[0].tags.is_empty());
         assert_eq!(
             picker.status().expect("status").text,
             "removed tag `rust` from `alpha`"
         );
 
-        set_term(&store, &mut picker, TermKind::Alias, "alpha", "gone", false);
+        set_term(
+            &store,
+            &mut picker,
+            TermKind::Alias,
+            &["alpha".to_owned()],
+            "gone",
+            false,
+        );
         let status = picker.status().expect("status");
         assert!(status.error);
         assert!(status.text.contains("is not set"), "{}", status.text);
     }
 
     #[test]
+    fn terms_batch_across_multiple_ids_and_report_partial() {
+        let (store, _dir) = store_with(vec![
+            project("alpha", "/x/alpha"),
+            project("beta", "/x/beta"),
+        ]);
+        let mut picker = picker_with(store.load().unwrap());
+        picker.set_mode(Mode::Prompt);
+
+        set_term(
+            &store,
+            &mut picker,
+            TermKind::Tag,
+            &["alpha".to_owned(), "beta".to_owned()],
+            "rust",
+            true,
+        );
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded[0].tags, vec!["rust".to_owned()]);
+        assert_eq!(loaded[1].tags, vec!["rust".to_owned()]);
+        assert_eq!(
+            picker.status().expect("status").text,
+            "added tag `rust` to 2 projects"
+        );
+        assert_eq!(picker.mode(), Mode::Search);
+
+        // Adding a tag that one project already has counts only the one that changed.
+        set_term(
+            &store,
+            &mut picker,
+            TermKind::Tag,
+            &["alpha".to_owned(), "beta".to_owned()],
+            "rust",
+            true,
+        );
+        assert_eq!(
+            picker.status().expect("status").text,
+            "added tag `rust` to 0 of 2 projects"
+        );
+
+        // Removing with a vanished id and one without the term reports partial.
+        set_term(
+            &store,
+            &mut picker,
+            TermKind::Tag,
+            &["alpha".to_owned(), "vanished".to_owned()],
+            "rust",
+            false,
+        );
+        assert!(store.load().unwrap()[0].tags.is_empty());
+        let status = picker.status().expect("status");
+        assert_eq!(status.text, "removed tag `rust` from 1 of 2 projects");
+        assert!(!status.error);
+
+        // Removing when nothing matched flags an error status.
+        set_term(
+            &store,
+            &mut picker,
+            TermKind::Tag,
+            &["alpha".to_owned(), "vanished".to_owned()],
+            "rust",
+            false,
+        );
+        let status = picker.status().expect("status");
+        assert_eq!(status.text, "removed tag `rust` from 0 of 2 projects");
+        assert!(status.error);
+    }
+
+    #[test]
     fn repath_relocates_a_stale_project() {
         let dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700");
+        }
         let target = dir.path().join("moved");
         std::fs::create_dir_all(&target).expect("create the target directory");
+        std::fs::write(target.join("Cargo.toml"), "[package]").expect("marker");
+        let discovery = crate::config::Discovery::default();
+        let context = Context {
+            data_dir: dir.path(),
+            discovery: &discovery,
+        };
         let (store, _dir) = store_with(vec![project("alpha", "/x/gone")]);
         let mut picker = picker_with(store.load().unwrap());
+        health(&context, &mut picker);
+        assert_eq!(picker.issues().len(), 1);
+        picker.set_mode(Mode::Prompt);
 
-        repath(&store, &mut picker, "alpha", target.to_str().unwrap(), None);
+        repath(
+            &store,
+            &context,
+            &mut picker,
+            "alpha",
+            target.to_str().unwrap(),
+            None,
+        );
         let saved = store.load().expect("load");
         assert_eq!(
             saved[0].path,
             project::normalize(&target).expect("canonical")
+        );
+        assert_eq!(saved[0].kind, project::Kind::Rust);
+        assert_eq!(
+            picker.mode(),
+            Mode::Health,
+            "repath closes the prompt and returns to Health"
+        );
+        assert!(
+            picker.issues().is_empty(),
+            "repathed project disappears from Health view"
         );
         assert!(
             picker
@@ -1228,6 +1499,11 @@ mod tests {
     #[test]
     fn repath_refuses_a_taken_path() {
         let dir = tempfile::tempdir().expect("tempdir");
+        let discovery = crate::config::Discovery::default();
+        let context = Context {
+            data_dir: dir.path(),
+            discovery: &discovery,
+        };
         let taken = dir.path().join("taken");
         std::fs::create_dir_all(&taken).expect("create the target directory");
         let canonical = project::normalize(&taken).expect("canonical");
@@ -1237,7 +1513,14 @@ mod tests {
         ]);
         let mut picker = picker_with(store.load().unwrap());
 
-        repath(&store, &mut picker, "alpha", taken.to_str().unwrap(), None);
+        repath(
+            &store,
+            &context,
+            &mut picker,
+            "alpha",
+            taken.to_str().unwrap(),
+            None,
+        );
         let status = picker.status().expect("status");
         assert!(status.error);
         assert!(
@@ -1359,5 +1642,33 @@ mod tests {
         let status = picker.status().expect("status");
         assert!(status.error);
         assert!(status.text.contains("does not exist"), "{}", status.text);
+    }
+
+    #[test]
+    fn add_note_persists_closes_prompt_and_guards_errors() {
+        let (store, _dir) = store_with(vec![project("alpha", "/x/alpha")]);
+        let mut picker = picker_with(store.load().unwrap());
+        picker.set_mode(Mode::Prompt);
+
+        add_note(&store, &mut picker, "alpha", "bad\nnote");
+        assert_eq!(picker.mode(), Mode::Prompt);
+        assert!(picker.status().expect("status").error);
+
+        add_note(&store, &mut picker, "alpha", "remember me");
+        assert_eq!(picker.mode(), Mode::Search);
+        let status = picker.status().expect("status");
+        assert!(!status.error);
+        assert_eq!(status.text, "added note 1 to `alpha`");
+        assert_eq!(picker.projects()[0].notes, vec!["remember me"]);
+        assert_eq!(store.load().unwrap()[0].notes, vec!["remember me"]);
+
+        add_note(&store, &mut picker, "ghost", "too late");
+        let status = picker.status().expect("status");
+        assert!(status.error);
+        assert!(
+            status.text.contains("no longer in the index"),
+            "{}",
+            status.text
+        );
     }
 }

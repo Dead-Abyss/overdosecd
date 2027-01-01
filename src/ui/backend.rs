@@ -132,19 +132,28 @@ fn query_cursor_position(tty: &mut File) -> io::Result<Option<Position>> {
         return Ok(None);
     }
 
+    read_cursor_report(tty, deadline)
+}
+
+/// Reads bytes from `tty` until a complete `ESC [ row ; col R` report arrives
+/// or `deadline` / `MAX_REPORT_BYTES` is reached.
+///
+/// Stopping on the first bare `'R'` broke whenever a user typed `R` (e.g.
+/// `"Rust"`) or pressed F3 (`ESC O R`) before the terminal answered; checking
+/// `parse_cursor_report` on each `'R'` keeps reading until the real report
+/// lands.
+fn read_cursor_report(tty: &mut impl Read, deadline: Instant) -> io::Result<Option<Position>> {
     let mut reply = Vec::with_capacity(MAX_REPORT_BYTES);
     let mut byte = [0u8; 1];
-    let mut saw_report = false;
     while reply.len() < MAX_REPORT_BYTES {
         match tty.read(&mut byte) {
-            // EOF before any answer means an unsupported query; after one,
-            // the last complete report is still usable.
             Ok(0) => break,
             Ok(_) => {
                 reply.push(byte[0]);
-                if byte[0] == b'R' {
-                    saw_report = true;
-                    break;
+                if byte[0] == b'R'
+                    && let Some(position) = parse_cursor_report(&reply)
+                {
+                    return Ok(Some(position));
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
@@ -157,11 +166,7 @@ fn query_cursor_position(tty: &mut File) -> io::Result<Option<Position>> {
             Err(err) => return Err(err),
         }
     }
-    Ok(if saw_report {
-        parse_cursor_report(&reply)
-    } else {
-        None
-    })
+    Ok(parse_cursor_report(&reply))
 }
 
 /// Writes `ESC [ 6 n`, retrying a non-blocking writer until `deadline`.
@@ -223,7 +228,7 @@ fn parse_cursor_report(reply: &[u8]) -> Option<Position> {
         if let Some(end) = reply[start..].iter().position(|&byte| byte == b'R')
             && let Ok(body) = std::str::from_utf8(&reply[start..start + end])
             && let Some((row, column)) = body.split_once(';')
-            && let (Ok(row), Ok(column)) = (row.parse::<u16>(), column.parse::<u16>())
+            && let (Some(row), Some(column)) = (parse_u16_digits(row), parse_u16_digits(column))
         {
             best = Some(Position {
                 x: column.saturating_sub(1),
@@ -233,6 +238,14 @@ fn parse_cursor_report(reply: &[u8]) -> Option<Position> {
         search = start;
     }
     best
+}
+
+/// Parses a non-empty ASCII-digit `u16` (rejecting `+5`, `-1`, and blanks).
+fn parse_u16_digits(text: &str) -> Option<u16> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
 }
 
 #[cfg(test)]
@@ -287,6 +300,7 @@ mod tests {
             b"\x1b[1;1",
             b"\x1b[;R",
             b"\x1b[a;bR",
+            b"\x1b[+5;10R",
             b"\x1b[0;0R", // parses, but saturates to the origin
         ] {
             let parsed = parse_cursor_report(reply);
@@ -348,5 +362,24 @@ mod tests {
             "an expired deadline means the query is unanswered"
         );
         assert!(stalled.out.is_empty(), "nothing partial is written");
+    }
+
+    #[test]
+    fn read_cursor_report_survives_early_r_and_f3_bytes() {
+        for stream in [
+            b"R\x1b[12;4R".as_slice(),
+            b"\x1bOR\x1b[12;4R".as_slice(),
+            b"Rust\x1b[12;4R".as_slice(),
+        ] {
+            let mut cursor = io::Cursor::new(stream);
+            let pos = read_cursor_report(&mut cursor, Instant::now() + Duration::from_secs(1))
+                .expect("read")
+                .expect("position");
+            assert_eq!(
+                pos,
+                Position { x: 3, y: 11 },
+                "must keep reading past stray R in {stream:?}"
+            );
+        }
     }
 }

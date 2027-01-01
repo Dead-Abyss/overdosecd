@@ -1,11 +1,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 use crate::paths;
 use crate::project::Project;
 use crate::store::json::read_legacy;
 use crate::store::sqlite::SqliteStore;
+
+/// How long a concurrent migration waits for the migration lock.
+const LOCK_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// What [`run`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,14 +34,95 @@ pub fn run(data_dir: &Path) -> Result<Outcome> {
     })
 }
 
+/// The lock file that serializes concurrent migrations.
+pub(crate) fn lock_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("projects.json.migrate.lock")
+}
+
+/// Acquires an exclusive flock on `projects.json.migrate.lock` with a short
+/// bounded retry so two processes starting together with a legacy
+/// `projects.json` never race across the rename/marker window.
+fn lock_migration(data_dir: &Path) -> Result<fs::File> {
+    use std::os::unix::io::AsRawFd;
+
+    paths::ensure_dir(data_dir)?;
+    let path = lock_path(data_dir);
+    paths::refuse_symlink(&path, "migration lock")?;
+    let file = match paths::open_lock_file(&path) {
+        Ok(Some(file)) => file,
+        Ok(None) => {
+            return Err(Error::Storage(format!(
+                "{} is not a regular lock file",
+                path.display()
+            )));
+        }
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(Error::SymlinkedPath {
+                kind: "migration lock",
+                path,
+            });
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let deadline = Instant::now() + LOCK_TIMEOUT;
+    loop {
+        // SAFETY: `flock` only inspects the descriptor, which `file` keeps
+        // open for the life of the returned guard.
+        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if result == 0 {
+            return Ok(file);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(err.into());
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::LockTimeout(path));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// [`run`] with an injectable save step, so a failed database write can be
 /// exercised without a read-only filesystem.
 fn run_with(data_dir: &Path, save: &dyn Fn(PathBuf, &[Project]) -> Result<()>) -> Result<Outcome> {
     let json_path = paths::store_file(data_dir);
     let db_path = paths::sqlite_file(data_dir);
+    let marker = marker_path(data_dir);
 
-    if db_path.exists() {
-        if !json_path.exists() {
+    // Fast path: nothing legacy and no marker means nothing to lock or migrate.
+    if fs::symlink_metadata(&json_path).is_err() && fs::symlink_metadata(&marker).is_err() {
+        paths::refuse_symlink(&db_path, "SQLite database")?;
+        if fs::symlink_metadata(&db_path).is_ok() {
+            return Ok(Outcome::AlreadyMigrated { db: db_path });
+        }
+        return Err(Error::NothingToMigrate(json_path));
+    }
+
+    let _guard = lock_migration(data_dir)?;
+    run_locked(data_dir, save)
+}
+
+/// Runs the migration while holding [`lock_migration`].
+fn run_locked(
+    data_dir: &Path,
+    save: &dyn Fn(PathBuf, &[Project]) -> Result<()>,
+) -> Result<Outcome> {
+    let json_path = paths::store_file(data_dir);
+    let db_path = paths::sqlite_file(data_dir);
+    let marker = marker_path(data_dir);
+
+    paths::refuse_symlink(&json_path, "legacy JSON index")?;
+    paths::refuse_symlink(&db_path, "SQLite database")?;
+    paths::refuse_symlink(&marker, "migration marker")?;
+
+    let db_exists = fs::symlink_metadata(&db_path).is_ok();
+    let json_exists = fs::symlink_metadata(&json_path).is_ok();
+    if db_exists {
+        if !json_exists {
             return Ok(Outcome::AlreadyMigrated { db: db_path });
         }
         if !SqliteStore::new(db_path.clone()).is_empty()? {
@@ -46,7 +131,7 @@ fn run_with(data_dir: &Path, save: &dyn Fn(PathBuf, &[Project]) -> Result<()>) -
                 db: db_path,
             });
         }
-    } else if !json_path.exists() {
+    } else if !json_exists {
         return Err(Error::NothingToMigrate(json_path));
     }
 
@@ -62,8 +147,7 @@ fn run_with(data_dir: &Path, save: &dyn Fn(PathBuf, &[Project]) -> Result<()>) -
     // The marker narrows what a crash can hide: it exists only while the JSON
     // is renamed aside and the database is not yet populated, so startup can
     // tell that state apart from a legitimately empty index.
-    let marker = marker_path(data_dir);
-    fs::write(&marker, b"migrating\n")?;
+    paths::write_private(&marker, b"migrating\n")?;
 
     let backup = paths::sibling_backup(&json_path, "migrated");
     if let Err(err) = fs::rename(&json_path, &backup) {
@@ -108,23 +192,35 @@ fn marker_path(data_dir: &Path) -> PathBuf {
 /// (or missing) database — which used to read as an empty index, silently.
 /// That state is reported instead, so the backup is findable.
 pub fn auto(data_dir: &Path) -> Result<Option<Outcome>> {
-    if !paths::store_file(data_dir).exists() {
-        if marker_path(data_dir).exists()
-            && let Some(backup) = interrupted_backup(data_dir)
-        {
-            let db = paths::sqlite_file(data_dir);
-            let empty = !db.exists() || SqliteStore::new(db).is_empty().unwrap_or(true);
-            if empty {
-                return Err(Error::Storage(format!(
-                    "an interrupted migration left no index; {} holds a migrated copy — rename it back to {} to recover (or remove it to start empty)",
-                    backup.display(),
-                    paths::store_file(data_dir).display()
-                )));
-            }
-        }
+    let json = paths::store_file(data_dir);
+    let marker = marker_path(data_dir);
+    if fs::symlink_metadata(&json).is_err() && fs::symlink_metadata(&marker).is_err() {
         return Ok(None);
     }
-    run(data_dir).map(Some)
+
+    let _guard = lock_migration(data_dir)?;
+    paths::refuse_symlink(&marker, "migration marker")?;
+    if fs::symlink_metadata(&json).is_ok() {
+        return run_locked(data_dir, &|db, projects| {
+            SqliteStore::new(db).save(projects)
+        })
+        .map(Some);
+    }
+    if fs::symlink_metadata(&marker).is_ok()
+        && let Some(backup) = interrupted_backup(data_dir)
+    {
+        let db = paths::sqlite_file(data_dir);
+        let empty =
+            fs::symlink_metadata(&db).is_err() || SqliteStore::new(db).is_empty().unwrap_or(true);
+        if empty {
+            return Err(Error::Storage(format!(
+                "an interrupted migration left no index; {} holds a migrated copy — rename it back to {} to recover (or remove it to start empty)",
+                backup.display(),
+                json.display()
+            )));
+        }
+    }
+    Ok(None)
 }
 
 /// The newest `projects.json.migrated-*` sibling, if one exists.
@@ -133,6 +229,10 @@ fn interrupted_backup(data_dir: &Path) -> Option<PathBuf> {
     for entry in fs::read_dir(data_dir).ok()?.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if !name.starts_with("projects.json.migrated-") {
+            continue;
+        }
+        // Do not follow symlinks when scanning for recovery backups.
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
             continue;
         }
         let Ok(modified) = entry.metadata().and_then(|metadata| metadata.modified()) else {
@@ -360,5 +460,83 @@ mod tests {
 
         assert_ne!(first, second, "backup names must not collide");
         assert!(first.exists() && second.exists());
+    }
+
+    #[test]
+    fn concurrent_auto_migrations_do_not_race() {
+        let dir = directory();
+        write_json(dir.path(), &[project("alpha"), project("beta")]);
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let path = dir.path().to_path_buf();
+                std::thread::spawn(move || auto(&path))
+            })
+            .collect();
+        let mut migrated = 0;
+        for handle in handles {
+            match handle.join().expect("thread").expect("no race error") {
+                Some(Outcome::Migrated { projects: 2, .. }) => migrated += 1,
+                None => {}
+                other => panic!("unexpected outcome: {other:?}"),
+            }
+        }
+        assert_eq!(migrated, 1, "exactly one thread runs the migration");
+        assert_eq!(
+            SqliteStore::new(paths::sqlite_file(dir.path()))
+                .load()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migration_refuses_dangling_json_and_marker_symlinks_and_writes_private_marker() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = directory();
+        std::os::unix::fs::symlink(dir.path().join("missing"), paths::store_file(dir.path()))
+            .expect("dangling json symlink");
+        assert!(matches!(
+            auto(dir.path()).unwrap_err(),
+            Error::SymlinkedPath { .. }
+        ));
+        assert!(matches!(
+            run(dir.path()).unwrap_err(),
+            Error::SymlinkedPath { .. }
+        ));
+
+        let dir2 = directory();
+        write_json(dir2.path(), &[project("alpha")]);
+        std::os::unix::fs::symlink(dir2.path().join("real"), marker_path(dir2.path()))
+            .expect("marker symlink");
+        assert!(matches!(
+            run(dir2.path()).unwrap_err(),
+            Error::SymlinkedPath { .. }
+        ));
+
+        // Marker is created mode 0600 during migration.
+        let dir3 = directory();
+        write_json(dir3.path(), &[project("alpha")]);
+        let marker = marker_path(dir3.path());
+        run_with(dir3.path(), &|db, projects| {
+            let mode = fs::symlink_metadata(&marker)
+                .expect("marker present")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "marker must be mode 0600");
+            SqliteStore::new(db).save(projects)
+        })
+        .expect("migrate");
+
+        // Symlinked backup is ignored by interrupted_backup.
+        let dir4 = directory();
+        let target = dir4.path().join("other");
+        fs::write(&target, "[]").unwrap();
+        let backup = paths::sibling_backup(&paths::store_file(dir4.path()), "migrated");
+        std::os::unix::fs::symlink(&target, &backup).unwrap();
+        assert_eq!(interrupted_backup(dir4.path()), None);
     }
 }

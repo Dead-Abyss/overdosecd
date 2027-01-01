@@ -1,11 +1,13 @@
-use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::PathBuf;
 
 use clap::ValueEnum;
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
+
+/// Largest config file `overdosecd` will read (1 MiB).
+const MAX_CONFIG_BYTES: u64 = 1 << 20;
 
 /// Environment variable pointing at an explicit config file.
 const ENV_CONFIG: &str = "OVERDOSECD_CONFIG";
@@ -272,8 +274,47 @@ pub fn load_status(location: &Location) -> (Result<Config>, Status) {
         return (Err(err), status);
     }
 
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
+    let text = match crate::paths::open_follow_io(path, MAX_CONFIG_BYTES) {
+        Ok(Some(file)) => {
+            let mut raw = Vec::new();
+            if let Err(err) = file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut raw) {
+                let message = err.to_string();
+                let error = Error::Config {
+                    origin: path.display().to_string(),
+                    message: message.clone(),
+                };
+                return (Err(error), invalid(message));
+            }
+            if raw.len() as u64 > MAX_CONFIG_BYTES {
+                let message = format!("larger than the {MAX_CONFIG_BYTES} byte config limit");
+                let error = Error::Config {
+                    origin: path.display().to_string(),
+                    message: message.clone(),
+                };
+                return (Err(error), invalid(message));
+            }
+            match String::from_utf8(raw) {
+                Ok(text) => text,
+                Err(err) => {
+                    let message = format!("not valid UTF-8: {err}");
+                    let error = Error::Config {
+                        origin: path.display().to_string(),
+                        message: message.clone(),
+                    };
+                    return (Err(error), invalid(message));
+                }
+            }
+        }
+        Ok(None) => {
+            let message = format!(
+                "not a regular file, or larger than the {MAX_CONFIG_BYTES} byte config limit"
+            );
+            let error = Error::Config {
+                origin: path.display().to_string(),
+                message: message.clone(),
+            };
+            return (Err(error), invalid(message));
+        }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             if location.explicit {
                 let error = Error::ConfigNotFound(path.clone());
@@ -291,11 +332,11 @@ pub fn load_status(location: &Location) -> (Result<Config>, Status) {
             let message = err.to_string();
             let error = Error::Config {
                 origin: path.display().to_string(),
-                message,
+                message: message.clone(),
             };
             // `Doctor` already prints the path; keep only the reason (the
             // parse branch below does the same).
-            let status = invalid(err.to_string());
+            let status = invalid(message);
             return (Err(error), status);
         }
     };
@@ -432,6 +473,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn temp_path(name: &str) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -768,5 +810,70 @@ mod tests {
             }
             other => panic!("expected Invalid, got {other:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_status_follows_symlinks_but_refuses_fifo_dir_oversized_and_bad_utf8() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("real.toml");
+        fs::write(&real, "[matching]\nambiguity_margin = 42\n").expect("write");
+        let link = dir.path().join("link.toml");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        let (res, status) = load_status(&Location {
+            path: Some(link.clone()),
+            explicit: true,
+        });
+        assert_eq!(
+            res.expect("symlinked config loads")
+                .matching
+                .ambiguity_margin,
+            42
+        );
+        assert_eq!(status, Status::Loaded { path: link });
+
+        // FIFO does not block.
+        let fifo = dir.path().join("config.fifo");
+        let raw = CString::new(fifo.as_os_str().as_bytes()).expect("path");
+        // SAFETY: fresh temp path.
+        assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+        let (res, status) = load_status(&Location {
+            path: Some(fifo),
+            explicit: true,
+        });
+        assert!(matches!(res, Err(Error::Config { .. })), "{res:?}");
+        assert!(matches!(status, Status::Invalid { .. }), "{status:?}");
+
+        // Directory is refused.
+        let (res, status) = load_status(&Location {
+            path: Some(dir.path().to_path_buf()),
+            explicit: true,
+        });
+        assert!(matches!(res, Err(Error::Config { .. })), "{res:?}");
+        assert!(matches!(status, Status::Invalid { .. }), "{status:?}");
+
+        // Oversized sparse file is refused.
+        let huge = dir.path().join("huge.toml");
+        let f = fs::File::create(&huge).expect("create");
+        f.set_len(MAX_CONFIG_BYTES + 1).expect("set_len");
+        let (res, status) = load_status(&Location {
+            path: Some(huge),
+            explicit: true,
+        });
+        assert!(matches!(res, Err(Error::Config { .. })), "{res:?}");
+        assert!(matches!(status, Status::Invalid { .. }), "{status:?}");
+
+        // Invalid UTF-8 is refused.
+        let bad_utf8 = dir.path().join("bad.toml");
+        fs::write(&bad_utf8, [0xff, 0xfe]).expect("write");
+        let (res, status) = load_status(&Location {
+            path: Some(bad_utf8),
+            explicit: true,
+        });
+        assert!(matches!(res, Err(Error::Config { .. })), "{res:?}");
+        assert!(matches!(status, Status::Invalid { .. }), "{status:?}");
     }
 }

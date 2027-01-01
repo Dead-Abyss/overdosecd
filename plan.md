@@ -9,9 +9,17 @@ and [README.md](README.md).
 
 ## Current state
 
-0.4.4 (2026-11-15) is the latest release — the full-repository review fixes
-(OCR session `3c611478`, 154 findings): bounded scoring and config, a stricter
-display-safety funnel, a crash-safe migration, locked visit counters,
+0.4.5 (2026-12-31) is the latest release — full-repository audit and
+hardening fixes (16 findings) plus ergonomic additions: absolute-path
+enforcement on jump output and import env overrides, `O_NOFOLLOW | O_NONBLOCK`
+lock files and SQLite sidecar checks, bounded config reads, multiline `enter`
+guards, `ocd --no-track`, `ocd -` previous-project jumping, `<project>:<TAB>`
+worktree branch completion (with Bash `COMP_WORDBREAKS` support),
+`list --tag`/`--pinned`, bare `info` defaulting to `$PWD`, picker note
+creation, `discovery::scan` depth semantics, picker Health/batch/cursor fixes,
+and `id_for_path` in `cmd_hook`. 0.4.4 (2026-11-15) was the full-repository review
+fixes (OCR session `3c611478`, 154 findings): bounded scoring and config, a
+stricter display-safety funnel, a crash-safe migration, locked visit counters,
 fingerprint row diffing, picker state/rendering fixes, and CI/release
 hardening. 0.4.3 was the remote-URL cap after `url.<base>.insteadOf`
 rewrites. 0.4.2 (2026-11-13) was correctness, safety, and terminal fixes from
@@ -63,9 +71,7 @@ Recorded so this is not reopened: the matcher's scoring and signal caps
 (output-frozen), `format_projects_with_missing` (the tested layout engine),
 `TtyBackend` and the `Session`/`PendingRestore` plumbing (each exists for a
 recorded failure), the `Picker` state machine (wide, not deep), the three
-import parsers, the picker's single-project git detection in the add/repath
-paths (one row, bounded; imports and `doctor --refresh` detect outside the
-lock), and the hand-rolled `git.rs` (v0.5.0 extends it; it is never
+import parsers, and the hand-rolled `git.rs` (v0.5.0 extends it; it is never
 replaced by `git2`/`gix`/subprocess).
 
 ### v0.5.0 — Git status & health UI

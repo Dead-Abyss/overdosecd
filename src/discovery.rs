@@ -104,7 +104,11 @@ fn is_skipped(skip: &[&str], name: &str, path: &Path) -> bool {
 
 /// Walks `root` and returns every directory it may offer, shallowest and
 /// project-like first when the cap bites. `root` itself is not included.
+/// Directories at depths `1..=options.max_depth` are included.
 pub fn scan(root: &Path, options: &Options) -> Vec<Dir> {
+    if options.max_depth == 0 || options.max_entries == 0 {
+        return Vec::new();
+    }
     // The index stores canonical paths; a canonical root keeps home rows
     // comparable to indexed paths (and to the canonicalized data dir) and
     // stops one directory being offered twice under two spellings.
@@ -129,46 +133,51 @@ pub fn scan(root: &Path, options: &Options) -> Vec<Dir> {
         .max(options.max_entries);
 
     while let Some((path, depth)) = queue.pop_front() {
-        if depth >= options.max_depth {
-            continue;
-        }
-        if dirs.len().saturating_add(queue.len()) >= budget {
-            break;
-        }
-        let Ok(entries) = fs::read_dir(&path) else {
-            continue;
-        };
-
-        let mut has_marker = false;
-        for entry in entries.flatten() {
-            // `file_type` does not follow symlinks: a linked directory is
-            // skipped instead of risking a loop.
-            let Ok(file_type) = entry.file_type() else {
+        // At `max_depth`, still include the directory itself (and detect
+        // whether it is project-like) without enqueueing its children.
+        let has_marker = if depth >= options.max_depth {
+            MARKERS.iter().any(|marker| path.join(marker).is_file())
+        } else {
+            let Ok(entries) = fs::read_dir(&path) else {
                 continue;
             };
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if file_type.is_dir() {
-                // The cache is JSON: one non-UTF-8 path would fail the whole
-                // write, not just this row. The display guard runs here, at
-                // queue time, so a hostile tree is never even walked.
-                if path.to_str().is_none()
-                    || contains_dangerous(&name)
-                    || contains_dangerous(&path.to_string_lossy())
-                    || is_skipped(&skip, &name, &path)
-                {
+            let mut has_marker = false;
+            let mut stopped_early = false;
+            for entry in entries.flatten() {
+                // `file_type` does not follow symlinks: a linked directory is
+                // skipped instead of risking a loop.
+                let Ok(file_type) = entry.file_type() else {
                     continue;
+                };
+                let entry_path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if file_type.is_dir() {
+                    // The cache is JSON: one non-UTF-8 path would fail the whole
+                    // write, not just this row. The display guard runs here, at
+                    // queue time, so a hostile tree is never even walked.
+                    if entry_path.to_str().is_none()
+                        || contains_dangerous(&name)
+                        || contains_dangerous(&entry_path.to_string_lossy())
+                        || is_skipped(&skip, &name, &entry_path)
+                    {
+                        continue;
+                    }
+                    // The budget is checked per child so a single wide
+                    // directory cannot grow the queue past it.
+                    if dirs.len().saturating_add(queue.len()) >= budget {
+                        stopped_early = true;
+                        break;
+                    }
+                    queue.push_back((entry_path, depth + 1));
+                } else if MARKERS.contains(&name.as_str()) {
+                    has_marker = true;
                 }
-                // The budget above is checked once per directory; a single
-                // wide directory must not grow the queue past it.
-                if dirs.len().saturating_add(queue.len()) >= budget {
-                    break;
-                }
-                queue.push_back((path, depth + 1));
-            } else if MARKERS.contains(&name.as_str()) {
-                has_marker = true;
             }
-        }
+            if stopped_early && !has_marker {
+                has_marker = MARKERS.iter().any(|marker| path.join(marker).is_file());
+            }
+            has_marker
+        };
 
         // The walk offers children, never the root itself.
         if depth == 0 {
@@ -191,6 +200,9 @@ pub fn scan(root: &Path, options: &Options) -> Vec<Dir> {
             depth,
             project_like,
         });
+        if dirs.len() >= budget {
+            break;
+        }
     }
 
     // Deterministic output, best candidates first when the cap truncates.
@@ -284,10 +296,19 @@ pub fn load_cache(path: &Path) -> Option<Cache> {
     if cache.version != CACHE_VERSION {
         return None;
     }
-    // A cache written before the control-character guard (or crafted by
-    // hand) must not put escape sequences in front of the terminal.
+    // Clamp future timestamps (clock skew, hand-edited cache) so a bogus
+    // `scanned_at` cannot make the cache stay fresh forever.
+    let now = Utc::now();
+    if cache.scanned_at > now {
+        cache.scanned_at = now;
+    }
+    // A cache written before the control-character or absolute-path guard (or
+    // crafted by hand) must not put relative paths or escape sequences in
+    // front of the terminal.
     cache.dirs.retain(|dir| {
-        !contains_dangerous(&dir.name) && !contains_dangerous(&dir.path.to_string_lossy())
+        dir.path.is_absolute()
+            && !contains_dangerous(&dir.name)
+            && !contains_dangerous(&dir.path.to_string_lossy())
     });
     Some(cache)
 }
@@ -350,16 +371,17 @@ mod tests {
     fn scan_is_bounded_skips_and_marks_projects() {
         let temp = fixture();
         let root = temp.path();
-        let options = options(4);
+        let options = options(3);
         let dirs = scan(root, &options);
         let found = names(&dirs);
 
         assert!(found.contains("code"), "{found:?}");
         assert!(found.contains("alpha"), "{found:?}");
+        assert!(found.contains("two"), "depth 3 is included: {found:?}");
         assert!(!found.contains("target"), "skipped trees are not walked");
         assert!(
             !found.contains("three"),
-            "max_depth stops the walk: {found:?}"
+            "max_depth stops the walk at depth 3: {found:?}"
         );
 
         let alpha = dirs.iter().find(|dir| dir.name == "alpha").expect("alpha");
@@ -369,6 +391,29 @@ mod tests {
         let code = dirs.iter().find(|dir| dir.name == "code").expect("code");
         assert!(!code.project_like);
         assert!(code.depth < alpha.depth);
+    }
+
+    #[test]
+    fn max_depth_one_scans_direct_children_and_detects_markers() {
+        let temp = fixture();
+        let root = temp.path();
+        touch(&root.join("top-proj"));
+        fs::write(root.join("top-proj/Cargo.toml"), "[package]").expect("marker");
+
+        let dirs = scan(root, &options(1));
+        let found = names(&dirs);
+        assert!(found.contains("code"), "{found:?}");
+        assert!(found.contains("deep"), "{found:?}");
+        assert!(found.contains("top-proj"), "{found:?}");
+        assert!(!found.contains("alpha"), "depth 2 excluded: {found:?}");
+        let top = dirs
+            .iter()
+            .find(|d| d.name == "top-proj")
+            .expect("top-proj");
+        assert!(top.project_like, "markers checked at max_depth");
+
+        assert!(names(&scan(root, &options(4))).contains("three"));
+        assert!(scan(root, &options(0)).is_empty());
     }
 
     #[test]
@@ -547,6 +592,44 @@ mod tests {
         let loaded = load_cache(&path).expect("load");
         let names: Vec<&str> = loaded.dirs.iter().map(|dir| dir.name.as_str()).collect();
         assert_eq!(names, ["good"], "old caches are filtered on load");
+    }
+
+    #[test]
+    fn cache_drops_relative_paths_and_clamps_future_scanned_at() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = cache_path(temp.path());
+        let future = Utc::now() + chrono::Duration::days(365);
+        let cache = Cache::new(
+            vec![
+                Dir {
+                    path: PathBuf::from("/home/user/abs"),
+                    name: "abs".to_owned(),
+                    depth: 1,
+                    project_like: false,
+                },
+                Dir {
+                    path: PathBuf::from("relative/dir"),
+                    name: "dir".to_owned(),
+                    depth: 1,
+                    project_like: false,
+                },
+                Dir {
+                    path: PathBuf::from(".."),
+                    name: "..".to_owned(),
+                    depth: 1,
+                    project_like: false,
+                },
+            ],
+            future,
+        );
+        save_cache(&path, &cache).expect("save");
+        let loaded = load_cache(&path).expect("load");
+        let names: Vec<&str> = loaded.dirs.iter().map(|dir| dir.name.as_str()).collect();
+        assert_eq!(names, ["abs"], "relative paths must be dropped");
+        assert!(
+            loaded.scanned_at <= Utc::now(),
+            "future scanned_at must be clamped"
+        );
     }
 
     #[cfg(unix)]

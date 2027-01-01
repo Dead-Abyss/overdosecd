@@ -69,11 +69,27 @@ pub(crate) struct Plan {
 
 /// The store location for `source`, honouring the tool's own override.
 pub fn resolve_path(source: ImportSource) -> Result<PathBuf> {
+    resolve_path_with(
+        source,
+        crate::dirs::os_env,
+        crate::dirs::data_local_dir,
+        project::home_dir,
+    )
+}
+
+/// Testable core of [`resolve_path`]; requires every env override to be
+/// absolute per `SECURITY.md`.
+fn resolve_path_with(
+    source: ImportSource,
+    lookup_env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    data_local_dir: impl Fn() -> Option<PathBuf>,
+    home_dir: impl Fn() -> Option<PathBuf>,
+) -> Result<PathBuf> {
     match source {
         ImportSource::Zoxide => {
-            let dir = match std::env::var_os("_ZO_DATA_DIR") {
-                Some(value) if !value.is_empty() => PathBuf::from(value),
-                _ => crate::dirs::data_local_dir()
+            let dir = match lookup_env("_ZO_DATA_DIR") {
+                Some(value) => crate::paths::absolute("$_ZO_DATA_DIR", Path::new(&value))?,
+                None => data_local_dir()
                     .ok_or_else(|| Error::Storage("could not determine the data directory".into()))?
                     .join("zoxide"),
             };
@@ -83,21 +99,19 @@ pub fn resolve_path(source: ImportSource) -> Result<PathBuf> {
             // The tool's own override names the directory directly; the
             // fallback is the XDG data directory, where a relative
             // `XDG_DATA_HOME` is ignored, per the specification.
-            let dir = match crate::dirs::os_env("AUTOJUMP_DATA_DIR") {
-                Some(value) => PathBuf::from(value),
-                None => crate::dirs::data_local_dir()
+            let dir = match lookup_env("AUTOJUMP_DATA_DIR") {
+                Some(value) => crate::paths::absolute("$AUTOJUMP_DATA_DIR", Path::new(&value))?,
+                None => data_local_dir()
                     .ok_or_else(|| Error::Storage("could not determine the data directory".into()))?
                     .join("autojump"),
             };
             Ok(dir.join("autojump.txt"))
         }
         ImportSource::ZshZ => {
-            if let Some(value) = std::env::var_os("ZSHZ_DATA")
-                && !value.is_empty()
-            {
-                return Ok(PathBuf::from(value));
+            if let Some(value) = lookup_env("ZSHZ_DATA") {
+                return crate::paths::absolute("$ZSHZ_DATA", Path::new(&value));
             }
-            project::home_dir()
+            home_dir()
                 .map(|home| home.join(".z"))
                 .ok_or_else(|| Error::Storage("could not determine the home directory".into()))
         }
@@ -289,12 +303,16 @@ fn parse_zshz(bytes: &[u8]) -> Parsed {
 
 /// Classifies every record against the index: what would be added (sorted by
 /// score, then path, and capped by `--limit`) and what is skipped and why.
+///
+/// Pass `detect_meta = false` for `--dry-run`, where preview discards git
+/// remotes and project kinds anyway.
 pub fn plan(
     parsed: &Parsed,
     projects: &[Project],
     home: Option<&Path>,
     min_score: Option<f64>,
     limit: Option<usize>,
+    detect_meta: bool,
 ) -> Plan {
     let mut plan = Plan {
         excluded: parsed.excluded,
@@ -373,12 +391,18 @@ pub fn plan(
         candidates.truncate(limit);
     }
     // `.git` and marker detection is filesystem work per candidate; only the
-    // entries that survived `--limit` need it.
+    // entries that survived `--limit` (and real imports) need it.
     plan.to_add = candidates
         .into_iter()
         .map(|candidate| NewProject {
-            git: project::GitInfo::detect(&candidate.path),
-            kind: project::kind_of(&candidate.path),
+            git: detect_meta
+                .then(|| project::GitInfo::detect(&candidate.path))
+                .flatten(),
+            kind: if detect_meta {
+                project::kind_of(&candidate.path)
+            } else {
+                project::Kind::Unknown
+            },
             path: candidate.path,
             use_count: candidate.use_count,
             last_used_at: candidate.last_used_at,
@@ -456,14 +480,15 @@ pub fn preview(plan: &Plan) -> Result<Vec<Project>> {
         .collect()
 }
 
-/// Applies a plan under the store lock, re-checking every path; returns
-/// `(imported, raced)` where `raced` entries were added by someone else
-/// between planning and the lock.
+/// Applies a plan under the store lock, re-checking every path in O(N + M);
+/// returns `(imported, raced, failed)` where `raced` entries were added by
+/// someone else between planning and the lock.
 pub fn apply(projects: &mut Vec<Project>, to_add: &[NewProject]) -> (usize, usize, usize) {
     let mut indexed: HashSet<PathBuf> = projects
         .iter()
         .map(|project| project.path.clone())
         .collect();
+    let mut ids: HashSet<String> = projects.iter().map(|project| project.id.clone()).collect();
     let (mut imported, mut raced, mut failed) = (0, 0, 0);
     for entry in to_add {
         // Membership is a set lookup, not a scan of every project per entry
@@ -472,34 +497,28 @@ pub fn apply(projects: &mut Vec<Project>, to_add: &[NewProject]) -> (usize, usiz
             raced += 1;
             continue;
         }
-        match project::insert(
-            projects,
+        let name = project::reject_control_chars_path(&entry.path)
+            .and_then(|()| project::default_name(&entry.path))
+            .and_then(|name| project::sanitize_value("project name", &name));
+        let Ok(name) = name else {
+            indexed.remove(&entry.path);
+            failed += 1;
+            continue;
+        };
+        let id = project::new_id_avoiding(&ids);
+        ids.insert(id.clone());
+        let mut created = project::build_project(
+            id,
+            name,
             entry.path.clone(),
-            None,
             Vec::new(),
             Vec::new(),
-            false,
             (entry.git.clone(), entry.kind),
-        ) {
-            // Only a path that appeared between planning and the lock is a
-            // race; anything else did not land and must not be reported as
-            // imported.
-            Err(Error::Duplicate { .. }) => {
-                raced += 1;
-            }
-            Err(_) => {
-                indexed.remove(&entry.path);
-                failed += 1;
-            }
-            Ok(_) => {
-                // `insert` pushed the new entry last.
-                if let Some(project) = projects.last_mut() {
-                    project.use_count = entry.use_count;
-                    project.last_used_at = entry.last_used_at;
-                }
-                imported += 1;
-            }
-        }
+        );
+        created.use_count = entry.use_count;
+        created.last_used_at = entry.last_used_at;
+        projects.push(created);
+        imported += 1;
     }
     (imported, raced, failed)
 }
@@ -757,7 +776,7 @@ mod tests {
         )];
         let home = temp.path().join("home");
 
-        let planned = plan(&parsed, &existing, Some(&home), None, None);
+        let planned = plan(&parsed, &existing, Some(&home), None, None, true);
         let names: Vec<&str> = planned
             .to_add
             .iter()
@@ -775,14 +794,14 @@ mod tests {
         assert_eq!(planned.malformed, 2);
 
         // Filters and the cap only shrink `to_add`.
-        let planned = plan(&parsed, &existing, Some(&home), Some(3.0), None);
+        let planned = plan(&parsed, &existing, Some(&home), Some(3.0), None, true);
         let names: Vec<&str> = planned
             .to_add
             .iter()
             .map(|entry| entry.path.file_name().unwrap().to_str().unwrap())
             .collect();
         assert_eq!(names, ["kept"], "min score drops the 2.4 weight");
-        let planned = plan(&parsed, &existing, Some(&home), None, Some(1));
+        let planned = plan(&parsed, &existing, Some(&home), None, Some(1), true);
         assert_eq!(planned.to_add.len(), 1);
         assert_eq!(
             planned.excluded, 4,
@@ -862,12 +881,74 @@ mod tests {
             }],
             ..Parsed::default()
         };
-        let plan = plan(&parsed, &[], None, None, None);
+        let plan = plan(&parsed, &[], None, None, None, true);
         assert_eq!(plan.unnameable, 1);
         assert!(
             plan.to_add.is_empty(),
             "nothing can be added for a nameless dir"
         );
+    }
+
+    #[test]
+    fn resolve_path_refuses_relative_overrides() {
+        for (source, var) in [
+            (ImportSource::Zoxide, "_ZO_DATA_DIR"),
+            (ImportSource::Autojump, "AUTOJUMP_DATA_DIR"),
+            (ImportSource::ZshZ, "ZSHZ_DATA"),
+        ] {
+            let err = resolve_path_with(
+                source,
+                |name| (name == var).then(|| std::ffi::OsString::from("relative/path")),
+                || Some(PathBuf::from("/data")),
+                || Some(PathBuf::from("/home/u")),
+            )
+            .expect_err("relative override refused");
+            assert!(matches!(err, Error::RelativePath { .. }), "{var}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn plan_skips_meta_detection_for_dry_run() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
+        fs::write(repo.join("Cargo.toml"), "[package]").expect("marker");
+        let parsed = Parsed {
+            records: vec![Record {
+                path: repo.to_str().unwrap().to_owned(),
+                score: 5.0,
+                visited: None,
+            }],
+            ..Parsed::default()
+        };
+        let dry = plan(&parsed, &[], None, None, None, false);
+        assert!(dry.to_add[0].git.is_none());
+        assert_eq!(dry.to_add[0].kind, project::Kind::Unknown);
+
+        let real = plan(&parsed, &[], None, None, None, true);
+        assert!(real.to_add[0].git.is_some());
+        assert_eq!(real.to_add[0].kind, project::Kind::Rust);
+    }
+
+    #[test]
+    fn apply_assigns_unique_ids_for_multiple_entries() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut entries = Vec::new();
+        for i in 0..5 {
+            let p = temp.path().join(format!("p{i}"));
+            fs::create_dir_all(&p).unwrap();
+            entries.push(NewProject {
+                path: project::normalize(&p).unwrap(),
+                use_count: i + 1,
+                last_used_at: None,
+                git: None,
+                kind: project::Kind::Unknown,
+            });
+        }
+        let mut projects = Vec::new();
+        assert_eq!(apply(&mut projects, &entries), (5, 0, 0));
+        let ids: HashSet<&str> = projects.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids.len(), 5, "all ids must be unique");
     }
 
     #[test]

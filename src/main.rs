@@ -38,7 +38,7 @@ use crate::cli::{
 use crate::config::ColorMode;
 use crate::error::{Error, Result};
 use crate::matcher::MatcherConfig;
-use crate::project::{Project, TermKind};
+use crate::project::{Kind, Project, TermKind};
 use crate::store::json::StoreFile;
 use crate::store::sqlite::SqliteStore;
 
@@ -81,6 +81,7 @@ fn run(cli: Cli) -> Result<i32> {
         cli.command,
         Command::Doctor(_)
             | Command::Complete { .. }
+            | Command::Completions { .. }
             | Command::Hook
             | Command::Init { .. }
             | Command::Enter { .. }
@@ -157,9 +158,15 @@ fn run(cli: Cli) -> Result<i32> {
                 .is_some_and(|config| config.storage.backend.is_some());
             cmd_doctor(&store, &data_dir, args, config_status, retired_storage)
         }
-        // Completion runs on every TAB press and uses no matcher knobs, so it
-        // deliberately does not fail on a broken config.
-        Command::Complete { prefix } => cmd_complete(&store, &prefix).map(|()| 0),
+        // Completion runs on every TAB press and uses no strict config, so it
+        // deliberately falls back to defaults on a broken config.
+        Command::Complete { prefix } => {
+            let defaults = config::Matching::default();
+            let matching = config
+                .as_ref()
+                .map_or_else(|_| &defaults, |cfg| &cfg.matching);
+            cmd_complete(&store, &prefix, &MatcherConfig::from(matching)).map(|()| 0)
+        }
         // The hook runs on every `cd`; it is silent on success and always
         // exits 0 so it can never break the shell's cd.
         Command::Hook => {
@@ -211,7 +218,7 @@ fn run(cli: Cli) -> Result<i32> {
                     };
                     return ui::run(&store, &context, &matching, color_mode, &options);
                 }
-                Command::Info { query } => cmd_info(&store, &query.join(" "), &matching, debug)?,
+                Command::Info { query } => cmd_info(&store, &query, &matching, debug)?,
                 Command::Remove(args) => cmd_remove(&store, args, &matching, debug)?,
                 Command::Pin { query } => {
                     cmd_pin(&store, &query.join(" "), true, &matching, debug)?
@@ -298,12 +305,17 @@ fn sanitize_terms(kind: &'static str, values: &[String]) -> Result<Vec<String>> 
 }
 
 fn cmd_list(store: &SqliteStore, args: ListArgs) -> Result<()> {
-    // Fail fast on a bad window, before touching the index.
+    // Fail fast on a bad window or tag, before touching the index.
     let since = args
         .since
         .as_deref()
         .map(|raw| time::parse_since(raw, Utc::now()))
         .transpose()?;
+    let mut tags = Vec::new();
+    for raw in &args.tag {
+        let clean = project::sanitize_value("tag", raw)?;
+        project::push_unique(&mut tags, &clean);
+    }
 
     // `list` shows no notes or profiles: the lean load skips both columns.
     let mut projects = store.load_lean()?;
@@ -312,6 +324,19 @@ fn cmd_list(store: &SqliteStore, args: ListArgs) -> Result<()> {
     }
     if let Some(kind) = args.kind {
         projects.retain(|project| project.kind == kind);
+    }
+    if args.pinned {
+        projects.retain(|project| project.pinned);
+    }
+    if !tags.is_empty() {
+        projects.retain(|project| {
+            tags.iter().all(|want| {
+                project
+                    .tags
+                    .iter()
+                    .any(|have| have.eq_ignore_ascii_case(want))
+            })
+        });
     }
     sort_projects(&mut projects, args.sort);
 
@@ -330,19 +355,19 @@ fn cmd_list(store: &SqliteStore, args: ListArgs) -> Result<()> {
 
     if args.json {
         let file = StoreFile::new(visible);
-        // Pretty JSON is multi-line by design; the raw sink keeps the
-        // trailing newline a line-oriented `curl | head` expects.
-        let mut body = serde_json::to_string_pretty(&file)?;
+        // Pretty JSON is multi-line by design; escape any dangerous character
+        // (bidi, C1, DEL, invisibles) as `\uXXXX` so the JSON stays valid,
+        // lossless, and safe for the output funnel.
+        let mut body = escape_json_dangerous(&serde_json::to_string_pretty(&file)?);
         body.push('\n');
         output::print(&body)
     } else if visible.is_empty() {
-        if let Some(kind) = args.kind {
-            output::print_line(&format!("no {} projects indexed", kind.label()))
-        } else if let Some(raw) = &args.since {
-            output::print_line(&format!("no projects jumped to since {raw}"))
-        } else {
-            output::print_line("no projects yet. run `overdosecd add <path>` to get started.")
-        }
+        output::print_line(&empty_list_message(
+            args.kind,
+            args.since.as_deref(),
+            &tags,
+            args.pinned,
+        ))
     } else {
         output::print(&output::format_projects_with_missing(
             &visible,
@@ -351,6 +376,67 @@ fn cmd_list(store: &SqliteStore, args: ListArgs) -> Result<()> {
             output::terminal_width(),
         ))
     }
+}
+
+/// The message `list` prints when no projects survive filtering.
+///
+/// Preserves the dedicated wording when exactly one filter is active and uses
+/// a combined message when multiple filter kinds are specified together.
+fn empty_list_message(
+    kind: Option<Kind>,
+    since: Option<&str>,
+    tags: &[String],
+    pinned: bool,
+) -> String {
+    let active = usize::from(kind.is_some())
+        + usize::from(since.is_some())
+        + usize::from(!tags.is_empty())
+        + usize::from(pinned);
+    match active {
+        0 => "no projects yet. run `overdosecd add <path>` to get started.".to_owned(),
+        1 => {
+            if let Some(kind) = kind {
+                format!("no {} projects indexed", kind.label())
+            } else if let Some(raw) = since {
+                format!("no projects jumped to since {}", sanitize::text(raw.trim()))
+            } else if pinned {
+                "no pinned projects".to_owned()
+            } else if tags.len() == 1 {
+                format!("no projects tagged `{}`", sanitize::text(&tags[0]))
+            } else {
+                let list = tags
+                    .iter()
+                    .map(|tag| format!("`{}`", sanitize::text(tag)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("no projects with tags {list}")
+            }
+        }
+        _ => "no projects matched the given filters".to_owned(),
+    }
+}
+
+/// Escapes any terminal-dangerous character (except `\n`, which pretty JSON
+/// uses for formatting) as JSON `\uXXXX` escapes, keeping valid lossless JSON.
+fn escape_json_dangerous(raw: &str) -> String {
+    if !raw
+        .chars()
+        .any(|ch| ch != '\n' && sanitize::is_dangerous(ch))
+    {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch != '\n' && sanitize::is_dangerous(ch) {
+            let mut buf = [0u16; 2];
+            for unit in ch.encode_utf16(&mut buf) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Resolves a query to its best match. Under `--debug`, every ranked
@@ -380,12 +466,81 @@ fn resolve(
 
 /// Prints completion candidates, one per line; used by the shell completion
 /// functions so `ocd <TAB>` offers the same values a jump would accept.
-fn cmd_complete(store: &SqliteStore, prefix: &str) -> Result<()> {
+///
+/// When `prefix` contains `:`, live worktree branches for the matched project
+/// are checked first; otherwise ordinary completion runs with no extra git I/O.
+fn cmd_complete(store: &SqliteStore, prefix: &str, matching: &MatcherConfig) -> Result<()> {
     let projects = store.load_lean()?;
-    for candidate in matcher::completion_candidates(&projects, prefix) {
+    let worktree = worktree_completion_candidates(&projects, prefix, matching);
+    let candidates = if worktree.is_empty() {
+        matcher::completion_candidates(&projects, prefix)
+    } else {
+        worktree
+    };
+    for candidate in candidates {
         output::print_line(&candidate)?;
     }
     Ok(())
+}
+
+/// Live `<repo>:<branch>` completion candidates for `prefix`, mirroring
+/// `cmd_goto`'s `rsplit_once(':')` lookup.
+fn worktree_completion_candidates(
+    projects: &[Project],
+    prefix: &str,
+    matching: &MatcherConfig,
+) -> Vec<String> {
+    let Some((repo, branch_prefix)) = prefix.rsplit_once(':') else {
+        return Vec::new();
+    };
+    let repo_trimmed = repo.trim();
+    if repo_trimmed.is_empty()
+        || sanitize::contains_dangerous(repo)
+        || sanitize::contains_dangerous(branch_prefix)
+    {
+        return Vec::new();
+    }
+    let Ok(found) = matcher::best(repo_trimmed, projects, matching) else {
+        return Vec::new();
+    };
+    if !found.all_confident() || !found.path.exists() {
+        return Vec::new();
+    }
+
+    let wanted = branch_prefix.to_lowercase();
+    let mut branches: Vec<String> = worktree_branches(&projects[found.index].path)
+        .into_iter()
+        .filter(|name| {
+            !sanitize::contains_dangerous(name) && name.to_lowercase().starts_with(&wanted)
+        })
+        .collect();
+    branches.sort_by_cached_key(|name| (name.to_lowercase(), name.clone()));
+    branches.dedup();
+    branches
+        .into_iter()
+        .map(|name| format!("{repo}:{name}"))
+        .collect()
+}
+
+/// Named branches from the project's current checkout and any existing sibling
+/// worktrees (detached HEADs and vanished checkouts are omitted, matching
+/// `worktree_for`).
+fn worktree_branches(project: &Path) -> Vec<String> {
+    let Some(git_dir) = git::git_dir(project) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    if let Some(git::Branch::Named(name)) = git::current_branch_in(&git_dir) {
+        names.push(name);
+    }
+    for worktree in git::worktrees_in(&git_dir) {
+        if worktree.path.exists()
+            && let Some(git::Branch::Named(name)) = worktree.branch
+        {
+            names.push(name);
+        }
+    }
+    names
 }
 
 /// The optional `cd` hook. Silent on success, at most one stderr line, and it
@@ -406,21 +561,22 @@ fn cmd_hook(store: &SqliteStore, data_dir: &Path, hooks: output::HookSettings) {
     let Ok(current) = project::normalize(&cwd) else {
         return;
     };
-    let projects = match store.load() {
-        Ok(projects) => projects,
-        Err(err) => {
-            warn(format!("cd hook could not read the index: {err}"));
+    if let Some(raw) = current.to_str() {
+        let id = match store.id_for_path(raw) {
+            Ok(id) => id,
+            Err(err) => {
+                warn(format!("cd hook could not read the index: {err}"));
+                return;
+            }
+        };
+        if let Some(id) = id {
+            if hooks.record
+                && let Err(err) = store.record_use(&id, Utc::now())
+            {
+                warn(format!("cd hook could not record the jump: {err}"));
+            }
             return;
         }
-    };
-
-    if let Some(project) = projects.iter().find(|project| project.path == current) {
-        if hooks.record
-            && let Err(err) = store.record_use(&project.id, Utc::now())
-        {
-            warn(format!("cd hook could not record the jump: {err}"));
-        }
-        return;
     }
 
     if !hooks.hint {
@@ -465,6 +621,13 @@ fn cmd_goto(
 ) -> Result<()> {
     let projects = store.load_lean()?;
 
+    // `-` jumps to the most recently used project other than the one
+    // containing `$PWD`. Checked before the worktree colon split and matcher
+    // so it never reaches `resolve`.
+    if query.trim() == "-" {
+        return goto_previous(store, &projects, no_track, debug);
+    }
+
     // `name:branch` targets a worktree of the matched project. It is a
     // separate, exact lookup: the colon form never reaches the matcher, so
     // scores, signals, and tie-breaks stay bit-identical.
@@ -478,15 +641,16 @@ fn cmd_goto(
             && (!confident || found.all_confident())
             && let Some(path) = worktree_for(&projects[found.index].path, branch)
         {
-            // Same existence rule as the normal path: a registrations file
-            // can name a checkout that no longer exists.
+            // Same absolute-path and existence rules as the normal path: a
+            // registrations file can name a checkout that no longer exists.
+            output::require_jump_path(&path)?;
             if !path.exists() {
                 return Err(Error::StaleDirectory {
                     name: format!("{}:{branch}", found.name),
                     path,
                 });
             }
-            return print_path(&path);
+            return output::print_jump_path(&path);
         }
     }
 
@@ -506,6 +670,7 @@ fn cmd_goto(
             reason,
         });
     }
+    output::require_jump_path(&found.path)?;
     if !found.path.exists() {
         return Err(Error::StaleDirectory {
             name: found.name,
@@ -516,7 +681,7 @@ fn cmd_goto(
     // The jump itself must never fail because of bookkeeping: print the path
     // first, then record usage and degrade lock or save failures to a warning.
     let id = projects[found.index].id.clone();
-    print_path(&found.path)?;
+    output::print_jump_path(&found.path)?;
 
     if !no_track {
         let now = Utc::now();
@@ -526,6 +691,82 @@ fn cmd_goto(
     }
 
     Ok(())
+}
+
+/// Jumps to the most recently used indexed project other than `current_id`.
+///
+/// Checks `output::require_jump_path` before `.exists()` so a planted relative,
+/// non-UTF-8, or unsafe entry fails closed instead of being skipped.
+fn goto_previous(
+    store: &SqliteStore,
+    projects: &[Project],
+    no_track: bool,
+    debug: bool,
+) -> Result<()> {
+    if projects.is_empty() {
+        return Err(Error::EmptyIndex);
+    }
+    let current_id = std::env::current_dir()
+        .ok()
+        .and_then(|dir| project::normalize(&dir).ok())
+        .and_then(|cwd| project::for_cwd(projects, &cwd))
+        .map(|index| projects[index].id.as_str());
+    let candidates = previous_project_indices(projects, current_id);
+    if candidates.is_empty() {
+        return Err(Error::NoPreviousProject);
+    }
+
+    for &index in &candidates {
+        let project = &projects[index];
+        output::require_jump_path(&project.path)?;
+        if project.path.exists() {
+            if debug {
+                output::print_stderr_line(&format!(
+                    "debug: previous project -> {} ({})",
+                    sanitize::text(&project.name),
+                    output::shorten_home(&project.path, project::home_dir().as_deref())
+                ))?;
+            }
+            output::print_jump_path(&project.path)?;
+            if !no_track {
+                let now = Utc::now();
+                if let Err(err) = store.record_use(&project.id, now) {
+                    let _ = output::print_stderr_line(&format!(
+                        "warning: could not record usage: {err}"
+                    ));
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    let first = &projects[candidates[0]];
+    Err(Error::StaleDirectory {
+        name: first.name.clone(),
+        path: first.path.clone(),
+    })
+}
+
+/// Indices of previously used projects excluding `current_id`, ordered most
+/// recently used first.
+fn previous_project_indices(projects: &[Project], current_id: Option<&str>) -> Vec<usize> {
+    let mut indices: Vec<usize> = projects
+        .iter()
+        .enumerate()
+        .filter(|(_, project)| {
+            project.last_used_at.is_some() && current_id != Some(project.id.as_str())
+        })
+        .map(|(index, _)| index)
+        .collect();
+    indices.sort_by_cached_key(|&index| {
+        let project = &projects[index];
+        (
+            std::cmp::Reverse(project.last_used_at),
+            project.name.to_lowercase(),
+            project.id.as_str(),
+        )
+    });
+    indices
 }
 
 /// The path of the project's checkout or sibling worktree on `branch`, read
@@ -546,25 +787,29 @@ fn worktree_for(project: &Path, branch: &str) -> Option<PathBuf> {
         .map(|worktree| worktree.path)
 }
 
-/// Prints a jump target. The line is captured by `cd "$(overdosecd goto …)"`,
-/// so a path a terminal would mangle is refused rather than escaped: an
-/// escaped path would be a wrong path.
-fn print_path(path: &Path) -> Result<()> {
-    // `goto` is machine output: an escaped or lossy path is a wrong path, so
-    // a dangerous or non-UTF-8 one is refused rather than rendered.
-    let Some(rendered) = path.to_str() else {
-        return Err(Error::NonUtf8Path(path.to_path_buf()));
-    };
-    if sanitize::contains_dangerous(rendered) {
-        return Err(Error::UnsafePath(sanitize::text(rendered)));
-    }
-    output::print_line(rendered)
-}
-
-fn cmd_info(store: &SqliteStore, query: &str, matching: &MatcherConfig, debug: bool) -> Result<()> {
+fn cmd_info(
+    store: &SqliteStore,
+    query: &[String],
+    matching: &MatcherConfig,
+    debug: bool,
+) -> Result<()> {
     let projects = store.load()?;
-    let found = resolve(&projects, query, matching, debug)?;
-    let project = &projects[found.index];
+    let (project, match_line) = if query.is_empty() {
+        if projects.is_empty() {
+            return Err(Error::EmptyIndex);
+        }
+        let cwd = std::env::current_dir()?;
+        let current = project::normalize(&cwd)?;
+        let index = project::for_cwd(&projects, &current).ok_or(Error::NotInProject(current))?;
+        (&projects[index], None)
+    } else {
+        let joined = query.join(" ");
+        let found = resolve(&projects, &joined, matching, debug)?;
+        (
+            &projects[found.index],
+            Some(format!("{} (score {})", found.reason.label(), found.score)),
+        )
+    };
     let dash = "-".to_owned();
 
     let created = project.created_at.format("%Y-%m-%d %H:%M UTC");
@@ -639,10 +884,9 @@ fn cmd_info(store: &SqliteStore, query: &str, matching: &MatcherConfig, debug: b
     } else {
         rows.push(("git:", "no".to_owned()));
     }
-    rows.push((
-        "match:",
-        format!("{} (score {})", found.reason.label(), found.score),
-    ));
+    if let Some(line) = match_line {
+        rows.push(("match:", line));
+    }
 
     for (label, value) in &rows {
         output::print_line(&output::info_line(label, value))?;
@@ -756,6 +1000,10 @@ fn cmd_rename(
     let (id, current_name) = resolve_id(store, old, matching, debug)?;
 
     let message = store.update(move |projects| {
+        if !projects.iter().any(|project| project.id == id) {
+            return Err(Error::NoLongerIndexed(current_name));
+        }
+
         let collision = projects
             .iter()
             .find(|project| project.id != id && project.name.eq_ignore_ascii_case(&new))
@@ -842,12 +1090,7 @@ fn cmd_note(
             let (id, name) = resolve_id(store, &project, matching, debug)?;
             let message = store.update(move |projects| {
                 let found = project::revalidate(projects, &id, name)?;
-                found.notes.push(text);
-                Ok(format!(
-                    "added note {} to `{}`",
-                    found.notes.len(),
-                    sanitize::text(&found.name)
-                ))
+                Ok(project::add_note(found, text))
             })?;
             output::print_line(&message)
         }
@@ -1030,6 +1273,7 @@ fn cmd_import(store: &SqliteStore, args: ImportArgs) -> Result<()> {
         home.as_deref(),
         args.min_score,
         args.limit,
+        !args.dry_run,
     );
 
     if args.dry_run {
@@ -1244,7 +1488,9 @@ fn cmd_doctor(
         };
         if !repairs.is_empty() {
             let requested = repairs.len();
-            let applied = store.update(|projects| Ok(doctor::apply_repairs(projects, &repairs)))?;
+            let prepared = doctor::prepare_repairs(&repairs);
+            let applied =
+                store.update(|projects| Ok(doctor::apply_repairs(projects, &prepared)))?;
             output::print_line(&format!("repaired {applied} of {requested} stale projects"))?;
             projects = store.load()?;
         }
@@ -1262,7 +1508,11 @@ fn cmd_doctor(
     };
 
     let mut report = doctor::inspect(data_dir, &projects);
-    report.issues.extend(link_issues);
+    for issue in link_issues {
+        if !report.issues.contains(&issue) {
+            report.issues.push(issue);
+        }
+    }
     if let config::Status::Invalid { path, message } = &config_status {
         report.issues.push(doctor::Issue::ConfigProblem {
             path: path.clone(),
@@ -1331,5 +1581,134 @@ mod tests {
             .map(|project| project.name.as_str())
             .collect();
         assert_eq!(names, ["alpha", "bravo"]);
+    }
+
+    #[test]
+    fn json_output_escapes_dangerous_chars_and_round_trips() {
+        let mut proj = Project::for_test("a\u{202e}b\u{9b}c\u{7f}d", "/tmp/test");
+        proj.notes.push("n\u{200b}\u{feff}".to_owned());
+        let file = StoreFile::new(vec![proj]);
+        let raw = serde_json::to_string_pretty(&file).expect("serialize");
+        let escaped = escape_json_dangerous(&raw);
+        assert!(
+            sanitize::foreign_escape_multiline(&escaped).is_none(),
+            "output funnel accepts escaped JSON: {escaped:?}"
+        );
+        let parsed: StoreFile = serde_json::from_str(&escaped).expect("round-trip JSON");
+        assert_eq!(parsed.projects[0].name, "a\u{202e}b\u{9b}c\u{7f}d");
+        assert_eq!(parsed.projects[0].notes, vec!["n\u{200b}\u{feff}"]);
+    }
+
+    #[test]
+    fn previous_project_indices_orders_recency_and_excludes_current() {
+        let now = Utc::now();
+        let mut a = Project::for_test("alpha", "/x/alpha");
+        a.id = "id-a".to_owned();
+        a.last_used_at = Some(now - chrono::Duration::seconds(30));
+        let mut b = Project::for_test("beta", "/x/beta");
+        b.id = "id-b".to_owned();
+        b.last_used_at = Some(now);
+        let mut c = Project::for_test("gamma", "/x/gamma");
+        c.id = "id-c".to_owned();
+        c.last_used_at = Some(now - chrono::Duration::seconds(10));
+        let never = Project::for_test("never", "/x/never");
+
+        let projects = vec![a, b, c, never];
+        assert_eq!(
+            previous_project_indices(&projects, Some("id-b")),
+            vec![2, 0]
+        );
+        assert_eq!(previous_project_indices(&projects, None), vec![1, 2, 0]);
+    }
+
+    #[test]
+    fn empty_list_message_preserves_single_and_combined_wording() {
+        assert_eq!(
+            empty_list_message(None, None, &[], false),
+            "no projects yet. run `overdosecd add <path>` to get started."
+        );
+        assert_eq!(
+            empty_list_message(Some(Kind::Go), None, &[], false),
+            "no go projects indexed"
+        );
+        assert_eq!(
+            empty_list_message(None, Some("\t7d\n"), &[], false),
+            "no projects jumped to since 7d"
+        );
+        assert_eq!(
+            empty_list_message(None, None, &[], true),
+            "no pinned projects"
+        );
+        assert_eq!(
+            empty_list_message(None, None, &["rust".to_owned()], false),
+            "no projects tagged `rust`"
+        );
+        assert_eq!(
+            empty_list_message(None, None, &["a".to_owned(), "b".to_owned()], false),
+            "no projects with tags `a`, `b`"
+        );
+        assert_eq!(
+            empty_list_message(Some(Kind::Rust), None, &["cli".to_owned()], true),
+            "no projects matched the given filters"
+        );
+    }
+
+    #[test]
+    fn worktree_completion_candidates_resolves_live_branches_and_drops_unsafe() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let main = dir.path().join("repo");
+        let wt_fix = dir.path().join("repo-fix");
+        let wt_gone = dir.path().join("repo-gone");
+        let wt_detached = dir.path().join("repo-det");
+        let wt_bad = dir.path().join("repo-bad");
+        std::fs::create_dir_all(main.join(".git/worktrees/fix")).unwrap();
+        std::fs::create_dir_all(main.join(".git/worktrees/gone")).unwrap();
+        std::fs::create_dir_all(main.join(".git/worktrees/det")).unwrap();
+        std::fs::create_dir_all(main.join(".git/worktrees/bad")).unwrap();
+        std::fs::create_dir_all(&wt_fix).unwrap();
+        std::fs::create_dir_all(&wt_detached).unwrap();
+        std::fs::create_dir_all(&wt_bad).unwrap();
+
+        std::fs::write(main.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        for (admin_name, checkout, branch) in [
+            ("fix", &wt_fix, "ref: refs/heads/fix-login\n"),
+            ("gone", &wt_gone, "ref: refs/heads/fix-gone\n"),
+            (
+                "det",
+                &wt_detached,
+                "0123456789abcdef0123456789abcdef01234567\n",
+            ),
+            ("bad", &wt_bad, "ref: refs/heads/fix\u{1b}[31m\n"),
+        ] {
+            let admin = main.join(".git/worktrees").join(admin_name);
+            std::fs::write(
+                admin.join("gitdir"),
+                format!("{}\n", checkout.join(".git").display()),
+            )
+            .unwrap();
+            std::fs::write(admin.join("HEAD"), branch).unwrap();
+            if checkout.exists() {
+                std::fs::write(
+                    checkout.join(".git"),
+                    format!("gitdir: {}\n", admin.display()),
+                )
+                .unwrap();
+            }
+        }
+
+        let projects = vec![Project::for_test("repo", main.to_str().expect("utf-8"))];
+        let matching = MatcherConfig::DEFAULT;
+
+        assert!(worktree_completion_candidates(&projects, "repo", &matching).is_empty());
+        assert_eq!(
+            worktree_completion_candidates(&projects, "REPO:", &matching),
+            vec!["REPO:fix-login", "REPO:main"]
+        );
+        assert_eq!(
+            worktree_completion_candidates(&projects, "repo:fi", &matching),
+            vec!["repo:fix-login"]
+        );
+        assert!(worktree_completion_candidates(&projects, ":main", &matching).is_empty());
+        assert!(worktree_completion_candidates(&projects, "repo:m\u{1b}", &matching).is_empty());
     }
 }

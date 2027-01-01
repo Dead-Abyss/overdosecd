@@ -224,6 +224,7 @@ class Harness:
         resize=None,
         color=False,
         answer_queries=True,
+        prefix_cursor_reply=b"",
         warmup=1.0,
     ):
         """Run argv under a pty; stdin+stderr are the tty, stdout is a file.
@@ -270,9 +271,10 @@ class Harness:
         self.final_screen = None
         pty_bytes = b""
         answered_at = 0
+        reply_prefix = prefix_cursor_reply
 
         def pump(wait):
-            nonlocal pty_bytes, answered_at
+            nonlocal pty_bytes, answered_at, reply_prefix
             ready, _, _ = select.select([fd], [], [], wait)
             if not ready:
                 return
@@ -295,8 +297,10 @@ class Harness:
                 try:
                     os.write(
                         fd,
-                        b"\x1b[%d;%dR" % (self.screen.row + 1, self.screen.col + 1),
+                        reply_prefix
+                        + b"\x1b[%d;%dR" % (self.screen.row + 1, self.screen.col + 1),
                     )
+                    reply_prefix = b""
                 except OSError:
                     return
 
@@ -617,6 +621,28 @@ class Harness:
             str(self.by_name("alpha")),
         )
 
+        self.setup()
+        code, out, _ = self.run(
+            [binary, "ui"],
+            [b"\t", b":", b"add a note", b"\r", b"smoke note", b"\r", b"\x03"],
+        )
+        self.check(
+            "palette note add cancels cleanly",
+            code == 1 and out == "",
+            f"code={code} out={out!r}",
+        )
+        notes = subprocess.run(
+            [binary, "--data-dir", self.data, "note", "list", "alpha"],
+            env=self.env(),
+            capture_output=True,
+            text=True,
+        )
+        self.check(
+            "palette note add persists the note",
+            notes.returncode == 0 and "1. smoke note" in notes.stdout,
+            f"code={notes.returncode} out={notes.stdout!r} err={notes.stderr!r}",
+        )
+
         # Marks make pin/remove act on a batch.
         self.setup()
         code, _, _ = self.run([binary, "ui"], [b"\t", b"m", b"j", b"m", b"\x10", b"\x03"])
@@ -772,6 +798,54 @@ class Harness:
                 code == 0 and bool(lines) and lines[-1] == alpha,
                 f"code={code} out={out!r}",
             )
+
+        # Health view deletion removes the stale row from the screen immediately.
+        self.setup()
+        shutil.rmtree(os.path.join(self.projects, "alpha"))
+        code, _, _ = self.run(
+            [binary, "ui"],
+            [b"\t", b":", b"health", b"\r", b"x", b"y", b"\x03"],
+            snapshot_at=6,
+        )
+        self.check(
+            "health delete drops stale row from screen",
+            code == 1
+            and not self.screen_has("stale `alpha`", self.snapshot)
+            and not any(p["name"] == "alpha" for p in self.index()),
+            f"code={code}\n" + "\n".join(self.snapshot or []),
+        )
+
+        # Marked rows batch tag additions through the palette.
+        self.setup()
+        code, _, _ = self.run(
+            [binary, "ui"],
+            [b"\t", b"m", b"j", b"m", b":", b"add a tag", b"\r", b"batchtag", b"\r", b"\x03"],
+        )
+        self.check(
+            "marked rows tag as a batch",
+            all(
+                p.get("tags") == ["batchtag"]
+                for p in self.index()
+                if p["name"] in ("alpha", "beta")
+            )
+            and self.by_name("gamma").get("tags") == [],
+            str([(p["name"], p.get("tags")) for p in self.index()]),
+        )
+
+        # Typing 'R' right before the cursor-position report arrives must not
+        # abort the read or leak `row;colR` into the search query.
+        self.setup()
+        code, out, pty = self.run(
+            [binary, "ui"],
+            [b"\r"],
+            prefix_cursor_reply=b"R",
+        )
+        self.check(
+            "early R before cursor report anchors and jumps cleanly",
+            code == 0 and out == alpha + "\n",
+            f"code={code} out={out!r}",
+        )
+        self.check_exit_cursor("early R before cursor report", pty, queries=1)
 
         # Entry profiles ([general] hooks): a wrapper jump exports the
         # profile's variables and runs its command inside this shell. Runs

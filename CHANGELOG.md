@@ -4,6 +4,97 @@ All notable changes to this project are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.5] - 2026-12-31
+
+Full-repository audit and hardening pass (16 findings) plus ergonomic
+additions: closes symlink/FIFO and relative-path gaps, hardens the shell
+wrappers and entry-profile guard, fixes picker Health/mouse/cursor-query bugs,
+tightens scale and docs, and adds `ocd -`, worktree branch completion,
+`list --tag`/`--pinned`, bare `info`, and picker note creation.
+
+### Added
+
+- `ocd -` / `overdosecd goto -` jumps straight to the most recently used
+  indexed project other than the one containing `$PWD` (skipping vanished
+  intermediates, failing closed on unsafe/relative paths, honoring
+  `--no-track`, and keeping `ocd --cmd -` CLI-only).
+- Worktree branch completion in `overdosecd complete`: prefixes containing `:`
+  resolve live `Branch::Named` branches from the matched project's current
+  checkout and existing sibling worktrees (skipping detached, vanished, and
+  unsafe names), with Bash `COMP_WORDBREAKS` colon-splitting support so
+  `ocd <repo>:<TAB>` and `ocd <repo>:<prefix><TAB>` work across bash, zsh, and
+  fish without extra git I/O on normal completions.
+- `list --tag <TAG>` (repeatable, AND, case-insensitive) and `list --pinned`
+  filters, with dedicated empty-list messages.
+- Bare `overdosecd info` defaults to the most specific indexed project
+  containing `$PWD` (reusing `project::for_cwd`, omitting the `match:` row).
+- Action palette `add a note` (`Action::NoteAdd` / `PromptKind::NoteAdd`) in
+  the interactive picker so single-line notes can be added without leaving the
+  TUI.
+
+### Security
+
+- Refuse relative jump targets in `goto` and `ui` through shared
+  `output::print_jump_path`, filter relative paths in `discovery::load_cache`,
+  flag them in `doctor`, and harden wrappers with `builtin cd --` and
+  `enter <shell> --`.
+- Open `hook-visits.lock` and `projects.json.migrate.lock` with
+  `O_NOFOLLOW | O_NONBLOCK`, mode `0600`, and `is_file()` checks so a planted
+  FIFO cannot hang `cd` and a symlink is never followed.
+- Check SQLite sidecars (`-wal`, `-shm`, `-journal`) for symlinks alongside
+  `projects.db`, run symlink refusal before `.exists()` in every store entry
+  point, write the migration marker via `paths::write_private`, and inspect
+  `hook-visits.*` permissions, sidecar symlinks, and owner write bits in
+  `doctor`.
+- Cap and non-blockingly read `config.toml` (`1 MiB`, `open_follow_io`) so a
+  FIFO or oversized config cannot hang or exhaust memory while keeping
+  dotfile-manager symlinks working.
+- Require `_ZO_DATA_DIR`, `AUTOJUMP_DATA_DIR`, and `ZSHZ_DATA` to be absolute
+  paths per `SECURITY.md`.
+- Escape terminal-dangerous characters inside `Error::Io` / `Error::Json`
+  display strings and emit `\uXXXX` escapes in `list --json`.
+
+### Fixed
+
+- Wrap `enter` commands in a multiline group in bash/zsh (`{\n...\n} || ...`)
+  and newline-separated `or` in fish so trailing `#` comments, `;`, or `&` do
+  not break the failure warning; end every `ocd` jump branch with `return 0`.
+- Support leading `ocd --no-track` across bash, zsh, and fish wrappers and
+  completions, guard `--query="$*"` with `IFS=' '`, and pass `--` to
+  `overdosecd complete`.
+- Keep reading cursor-position reports past bare `'R'` bytes (e.g. typing `R`
+  or F3) and require ASCII digits in `parse_cursor_report`.
+- Sanitize and trim `--since` when printing the empty `list --since` message.
+- Park colliding paths during `SqliteStore::apply_diff` and `save` so path
+  swaps/chains no longer hit `UNIQUE constraint failed: projects.path`.
+- Track claimed targets in `doctor --fix`, detect git/kind metadata outside the
+  write lock via `doctor::prepare_repairs`, update `project.kind` on relocate,
+  flag invalid profile env keys in `doctor`, and revalidate `id` before
+  `NameTaken` in `rename`.
+- Refresh Health rows after `remove` and `repath` in the picker, close the
+  `repath` prompt on success, ignore mouse events behind confirmations / Help /
+  Prompt, ignore `Alt+char` in the palette, and guard cursor placement on
+  zero-width bordered input columns.
+- Fix `discovery::scan` `max_depth` off-by-one so depths `1..=max_depth` are
+  included, reject `--max-depth 0`, clamp future `scanned_at` in `load_cache`,
+  canonicalize worktree paths, and preserve trailing `/` in `~/` and `./`
+  `gitdir:` patterns.
+- Serialize concurrent legacy migrations with `projects.json.migrate.lock`,
+  ignore symlinked recovery backups, include `completions` in lenient startup
+  dispatch, validate schema version before creating a backup, and clean up temp
+  files on `write_private` failures with a monotonic counter.
+- Batch picker `alias`/`tag` prompts across marked rows (`m`), matching
+  `README.md` and `AGENTS.md`.
+- Update documentation drift (`README.md` Rust 1.100 and `list --since`,
+  `output::format_times` comment).
+
+### Performance
+
+- Use indexed `SqliteStore::id_for_path` in `cmd_hook` instead of loading the
+  entire index on every `cd`.
+- Skip git/kind detection on `import --dry-run` and avoid O(M*(N+M)) scans in
+  `import::apply` with `project::new_id_avoiding`.
+
 ## [0.4.4] - 2026-11-15
 
 Full-repository review fixes (OCR session `3c611478`): 154 findings triaged,

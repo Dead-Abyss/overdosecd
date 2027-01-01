@@ -1,3 +1,4 @@
+use std::fs;
 use std::io::{self, Read};
 use std::path::PathBuf;
 
@@ -320,6 +321,17 @@ pub fn load_status(location: &Location) -> (Result<Config>, Status) {
                 let error = Error::ConfigNotFound(path.clone());
                 let status = invalid(format!("not found (from {ENV_CONFIG})"));
                 return (Err(error), status);
+            }
+            // A dangling symlink at the platform path is a broken config, not
+            // an absent one: report it instead of silently resetting to the
+            // built-in defaults.
+            if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+                let message = "symbolic link target does not exist".to_owned();
+                let error = Error::Config {
+                    origin: path.display().to_string(),
+                    message: message.clone(),
+                };
+                return (Err(error), invalid(message));
             }
             return (
                 Ok(Config::default()),

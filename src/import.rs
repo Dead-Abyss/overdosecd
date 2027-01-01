@@ -7,7 +7,7 @@
 //! fabricated — so `info` history and `list --since` never claim jumps that
 //! did not happen on this machine.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -319,8 +319,9 @@ pub fn plan(
         malformed: parsed.malformed,
         ..Plan::default()
     };
-    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut seen: HashMap<PathBuf, usize> = HashMap::new();
     let mut candidates: Vec<Candidate> = Vec::new();
+    let now = Utc::now();
     // Membership in the index, checked once per record instead of scanning
     // the whole project list per record.
     let indexed: HashSet<&Path> = projects
@@ -358,7 +359,14 @@ pub fn plan(
             plan.existing += 1;
             continue;
         }
-        if !seen.insert(canonical.clone()) {
+        // A symlink and its real directory (or a repeated entry) normalize to
+        // one path: keep the strongest score and newest timestamp, not just
+        // the first record seen.
+        let visited = record.visited.map(|when| when.min(now));
+        if let Some(&index) = seen.get(&canonical) {
+            let existing = &mut candidates[index];
+            existing.use_count = existing.use_count.max(use_count);
+            existing.last_used_at = existing.last_used_at.max(visited);
             plan.excluded += 1;
             continue;
         }
@@ -372,10 +380,12 @@ pub fn plan(
             plan.unnameable += 1;
             continue;
         }
+        let index = candidates.len();
+        seen.insert(canonical.clone(), index);
         candidates.push(Candidate {
             path: canonical,
             use_count,
-            last_used_at: record.visited,
+            last_used_at: visited,
         });
     }
 
@@ -461,7 +471,12 @@ pub fn preview(plan: &Plan) -> Result<Vec<Project>> {
         .map(|entry| {
             Ok(Project {
                 id: String::new(),
-                name: project::default_name(&entry.path)?,
+                // Same trimming and validation the real import applies, so
+                // `--dry-run` and the real run agree on names.
+                name: project::sanitize_value(
+                    "project name",
+                    &project::default_name(&entry.path)?,
+                )?,
                 path: entry.path.clone(),
                 aliases: Vec::new(),
                 tags: Vec::new(),
@@ -806,6 +821,47 @@ mod tests {
         assert_eq!(
             planned.excluded, 4,
             "the capped candidate counts as excluded"
+        );
+    }
+
+    #[test]
+    fn duplicate_paths_merge_the_best_score_newest_time_and_clamp_future() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().join("alpha");
+        fs::create_dir_all(&dir).expect("create");
+        let now = Utc::now();
+        let older = now - chrono::Duration::days(30);
+        let future = now + chrono::Duration::days(365);
+        let path = dir.to_str().unwrap().to_owned();
+        let parsed = Parsed {
+            records: vec![
+                Record {
+                    path: path.clone(),
+                    score: 3.0,
+                    visited: Some(older),
+                },
+                Record {
+                    path,
+                    score: 9.0,
+                    visited: Some(future),
+                },
+            ],
+            excluded: 0,
+            malformed: 0,
+        };
+
+        let planned = plan(&parsed, &[], None, None, None, false);
+        assert_eq!(planned.to_add.len(), 1, "one merged entry");
+        assert_eq!(planned.to_add[0].use_count, 9, "higher score wins");
+        let when = planned.to_add[0].last_used_at.expect("timestamp");
+        assert!(
+            when <= Utc::now(),
+            "a future timestamp is clamped to now, got {when}"
+        );
+        assert!(when >= now - chrono::Duration::seconds(5), "{when}");
+        assert_eq!(
+            planned.excluded, 1,
+            "the duplicate record still counts excluded"
         );
     }
 

@@ -34,7 +34,7 @@ use ratatui::{Terminal, TerminalOptions, Viewport};
 
 use crate::config::{ColorMode, MouseMode, Ui};
 use crate::discovery::{self, Dir};
-use crate::doctor::{self, Issue, PreparedRepair, Repair};
+use crate::doctor::{self, Issue, PreparedRepair};
 use crate::error::{Error, Result};
 use crate::git;
 use crate::matcher::MatcherConfig;
@@ -329,7 +329,14 @@ fn refresh_details(store: &SqliteStore, picker: &mut Picker) -> bool {
         .projects()
         .iter()
         .find(|project| project.id == id)
-        .and_then(|project| git::current_branch(&project.path).map(git::Branch::label));
+        .and_then(|project| {
+            // A planted relative row must not probe `$PWD`'s `.git`.
+            project
+                .path
+                .is_absolute()
+                .then(|| git::current_branch(&project.path).map(git::Branch::label))
+                .flatten()
+        });
     let history = match store.recent_uses(&id, 5) {
         Ok(history) => history,
         Err(err) => {
@@ -402,11 +409,11 @@ fn apply(
             Ok(None)
         }
         RunAction::Health => {
-            health(context, picker);
+            health(store, context, picker);
             Ok(None)
         }
         RunAction::Migrate => {
-            migrate_index(context, picker);
+            migrate_index(store, context, picker);
             Ok(None)
         }
     }
@@ -417,7 +424,7 @@ fn missing_target(path: &Path, home: Option<&Path>) -> Option<String> {
     if !path.is_absolute() {
         return Some(format!("refusing relative path: {}", sanitize::path(path)));
     }
-    if path.exists() {
+    if project::is_live(path) {
         return None;
     }
     Some(format!(
@@ -456,10 +463,12 @@ fn pin(store: &SqliteStore, picker: &mut Picker, ids: &[String], pinned: bool) {
             let verb = if pinned { "pinned" } else { "unpinned" };
             let single = ids.first().map(|id| picker.name_of(id));
             let message = batch_message(verb, applied, ids, single.as_deref().unwrap_or_default());
-            picker.set_pinned_ids(ids, pinned);
+            // Reload instead of flipping the in-memory copies: a row deleted
+            // by another process would otherwise stay visible, pinned in memory.
             let preserve = picker.selected_project().map(|project| project.id.clone());
-            picker.refilter(preserve.as_deref());
-            picker.set_status(message, false);
+            if reload(store, picker, preserve.as_deref()) {
+                picker.set_status(message, false);
+            }
         }
         Err(err) => picker.set_status(error_status(&err), true),
     }
@@ -515,9 +524,10 @@ fn rename(store: &SqliteStore, picker: &mut Picker, id: String, name: String, fo
             return Err(Error::NoLongerIndexed(target_name));
         }
 
+        let lowered = target_name.to_lowercase();
         let collision = projects
             .iter()
-            .find(|project| project.id != id && project.name.eq_ignore_ascii_case(&target_name));
+            .find(|project| project.id != id && project.name.to_lowercase() == lowered);
         if let Some(collision) = collision
             && !force
         {
@@ -668,14 +678,30 @@ fn repath(
         }
     };
 
-    let prepared = doctor::prepare_repairs(&[Repair::Relocate {
-        id: id.to_owned(),
-        path: path.clone(),
-    }]);
-    let result = store.update(move |projects| Ok(doctor::apply_repairs(projects, &prepared)));
+    let target_id = id.to_owned();
+    let target_name = picker.name_of(id);
+    let new_path = path.clone();
+    let detected = (project::GitInfo::detect(&path), project::kind_of(&path));
+    let result = store.update(move |projects| {
+        // Distinguish a vanished row from a concurrent path collision instead
+        // of reporting both as "no longer indexed".
+        if let Some(other) = projects
+            .iter()
+            .find(|project| project.id != target_id && project.path == new_path)
+        {
+            return Err(Error::PathTaken(other.path.clone()));
+        }
+        let Some(project) = projects.iter_mut().find(|project| project.id == target_id) else {
+            return Err(Error::NoLongerIndexed(target_name));
+        };
+        project.path = new_path;
+        project.git = detected.0.clone();
+        project.kind = detected.1;
+        Ok(())
+    });
 
     match result {
-        Ok(1) => {
+        Ok(()) => {
             // Close the prompt immediately so a second Enter cannot re-submit
             // even if reload fails.
             picker.set_mode(picker::Mode::Health);
@@ -687,7 +713,6 @@ fn repath(
                 );
             }
         }
-        Ok(_) => picker.set_status("that project is no longer indexed", true),
         Err(err) => picker.set_status(error_status(&err), true),
     }
 }
@@ -704,7 +729,12 @@ fn health_rows(context: &Context, picker: &Picker) -> Vec<IssueRow> {
 }
 
 /// Runs the read-only doctor checks and shows them as a list.
-fn health(context: &Context, picker: &mut Picker) {
+fn health(store: &SqliteStore, context: &Context, picker: &mut Picker) {
+    // Reload first: `r` and the palette entry must check the current index,
+    // not the snapshot the picker was opened with.
+    if !reload(store, picker, None) {
+        return;
+    }
     let rows = health_rows(context, picker);
 
     // Always replace the list, including with an empty one: a re-check after
@@ -764,6 +794,10 @@ fn issue_row(issue: &Issue, home: Option<&Path>) -> IssueRow {
             "visit store mode is {mode:o}, expected 600: {}",
             output::shorten_home(path, home)
         )),
+        Issue::SidecarPermissions { path, mode } => informational(format!(
+            "storage file mode is {mode:o}, expected 600: {}",
+            output::shorten_home(path, home)
+        )),
         Issue::RelativePath { name, path } => informational(format!(
             "relative path `{}` -> {} (must be absolute)",
             sanitize::text(name),
@@ -799,24 +833,27 @@ fn issue_row(issue: &Issue, home: Option<&Path>) -> IssueRow {
     }
 }
 
-/// Runs `overdosecd migrate` from the palette.
-fn migrate_index(context: &Context, picker: &mut Picker) {
-    match migrate::run(context.data_dir) {
+/// Runs `overdosecd migrate` from the palette and reloads the index so the
+/// newly migrated projects appear in the list.
+fn migrate_index(store: &SqliteStore, context: &Context, picker: &mut Picker) {
+    let message = match migrate::run(context.data_dir) {
         Ok(migrate::Outcome::Migrated { projects, backup }) => {
             let backup_name = backup
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| backup.display().to_string());
-            picker.set_status(
-                format!("migrated {projects} projects to projects.db (kept as {backup_name})"),
-                false,
-            );
+            format!("migrated {projects} projects to projects.db (kept as {backup_name})")
         }
-        Ok(migrate::Outcome::AlreadyMigrated { db }) => picker.set_status(
-            format!("already migrated: {} is present", db.display()),
-            false,
-        ),
-        Err(err) => picker.set_status(error_status(&err), true),
+        Ok(migrate::Outcome::AlreadyMigrated { db }) => {
+            format!("already migrated: {} is present", db.display())
+        }
+        Err(err) => {
+            picker.set_status(error_status(&err), true);
+            return;
+        }
+    };
+    if reload(store, picker, None) {
+        picker.set_status(message, false);
     }
 }
 
@@ -900,11 +937,13 @@ fn add_project(store: &SqliteStore, picker: &mut Picker, input: &str) {
         }
     };
 
+    // Close the prompt before reloading: a failed load must not leave it open
+    // for a second Enter to re-submit an add that already happened.
+    picker.set_mode(picker::Mode::Search);
     match store.load() {
         Ok(projects) => {
             picker.set_projects(projects, None);
             picker.set_query(sanitize::text(&name));
-            picker.set_mode(picker::Mode::Search);
             picker.set_status(message, false);
         }
         Err(err) => picker.set_status(error_status(&err), true),
@@ -951,6 +990,32 @@ fn error_status(err: &Error) -> String {
     }
 }
 
+/// Which terminal modes were actually turned on, so cleanup only disables
+/// those: never send `DisableMouseCapture` to a terminal where mouse capture
+/// was never enabled (that would kill the enclosing tmux/editor's mouse).
+#[derive(Clone, Copy, Default)]
+struct TerminalModes {
+    raw: bool,
+    paste: bool,
+    mouse: bool,
+}
+
+/// Leaves the enabled modes: escape disables and cursor show *before*
+/// `disable_raw_mode()`, because re-enabling ECHO first lets in-flight mouse
+/// bytes echo raw onto the shell prompt.
+fn restore_modes(output: &mut File, modes: TerminalModes) {
+    if modes.paste {
+        let _ = execute!(output, DisableBracketedPaste);
+    }
+    if modes.mouse {
+        let _ = execute!(output, DisableMouseCapture);
+    }
+    let _ = execute!(output, cursor::Show);
+    if modes.raw {
+        let _ = disable_raw_mode();
+    }
+}
+
 /// Owns the terminal for the picker: raw mode, bracketed paste, optional
 /// mouse capture, and the inline viewport.
 ///
@@ -961,6 +1026,7 @@ fn error_status(err: &Error) -> String {
 struct Session {
     terminal: Terminal<backend::TtyBackend>,
     output: File,
+    modes: TerminalModes,
 }
 
 impl Session {
@@ -968,13 +1034,13 @@ impl Session {
         // Until the session exists, this guard undoes any partial setup.
         let mut pending = PendingRestore {
             output: Some(open_tty(false)?),
+            modes: TerminalModes::default(),
         };
 
         enable_raw_mode()?;
+        pending.modes.raw = true;
         execute!(pending.output(), EnableBracketedPaste)?;
-        if options.mouse {
-            execute!(pending.output(), EnableMouseCapture)?;
-        }
+        pending.modes.paste = true;
 
         let rows = ratatui::crossterm::terminal::size().map_or(24, |(_, rows)| rows);
         let backend = backend::TtyBackend::new(open_tty(false)?, open_tty(true)?);
@@ -985,9 +1051,18 @@ impl Session {
             },
         )?;
 
+        // Mouse capture starts only after the cursor query ran: with
+        // mouse-motion tracking on, a 70-byte move burst filled the query's
+        // report buffer and left a torn sequence queued as typed input.
+        if options.mouse {
+            execute!(pending.output(), EnableMouseCapture)?;
+            pending.modes.mouse = true;
+        }
+
         Ok(Self {
             terminal,
             output: pending.output.take().expect("still armed"),
+            modes: pending.modes,
         })
     }
 }
@@ -1006,13 +1081,7 @@ impl Drop for Session {
         let backend = self.terminal.backend_mut();
         let _ = backend.set_cursor_position(area.as_position());
         let _ = backend.clear_region(ClearType::AfterCursor);
-        let _ = disable_raw_mode();
-        let _ = execute!(
-            &mut self.output,
-            DisableBracketedPaste,
-            DisableMouseCapture,
-            cursor::Show
-        );
+        restore_modes(&mut self.output, self.modes);
     }
 }
 
@@ -1020,6 +1089,7 @@ impl Drop for Session {
 /// owns the cleanup.
 struct PendingRestore {
     output: Option<File>,
+    modes: TerminalModes,
 }
 
 impl PendingRestore {
@@ -1031,13 +1101,7 @@ impl PendingRestore {
 impl Drop for PendingRestore {
     fn drop(&mut self) {
         if let Some(output) = &mut self.output {
-            let _ = disable_raw_mode();
-            let _ = execute!(
-                output,
-                DisableBracketedPaste,
-                DisableMouseCapture,
-                cursor::Show
-            );
+            restore_modes(output, self.modes);
         }
     }
 }
@@ -1247,7 +1311,7 @@ mod tests {
         let (store, _dir) = store_with(vec![project("alpha", "/x/gone")]);
         let mut picker = picker_with(store.load().unwrap());
 
-        health(&context, &mut picker);
+        health(&store, &context, &mut picker);
         assert_eq!(picker.issues().len(), 1);
         remove(&store, &context, &mut picker, &["alpha".to_owned()]);
         assert_eq!(picker.mode(), Mode::Health);
@@ -1458,7 +1522,7 @@ mod tests {
         };
         let (store, _dir) = store_with(vec![project("alpha", "/x/gone")]);
         let mut picker = picker_with(store.load().unwrap());
-        health(&context, &mut picker);
+        health(&store, &context, &mut picker);
         assert_eq!(picker.issues().len(), 1);
         picker.set_mode(Mode::Prompt);
 
@@ -1550,7 +1614,7 @@ mod tests {
             discovery: &discovery,
         };
 
-        health(&context, &mut picker);
+        health(&store, &context, &mut picker);
         assert_eq!(picker.mode(), Mode::Health);
         let rows = picker.issues();
         assert_eq!(rows.len(), 1, "one stale project: {rows:?}");
@@ -1593,13 +1657,19 @@ mod tests {
             discovery: &discovery,
         };
 
-        health(&context, &mut picker);
+        health(&store, &context, &mut picker);
         assert_eq!(picker.issues().len(), 1, "the stale row is listed");
 
-        // The project is healed; the next check must drop the old row instead
-        // of leaving it armed for `x`.
-        picker.set_projects(vec![project("alpha", dir.path().to_str().unwrap())], None);
-        health(&context, &mut picker);
+        // The project is healed in the store; the next check (which reloads
+        // first) must drop the old row instead of leaving it armed for `x`.
+        let healed = dir.path().to_str().unwrap().to_owned();
+        store
+            .update(move |projects| {
+                projects[0].path = PathBuf::from(healed);
+                Ok(())
+            })
+            .expect("heal the project");
+        health(&store, &context, &mut picker);
         assert!(
             picker.issues().is_empty(),
             "a clean re-check must clear the stale rows"

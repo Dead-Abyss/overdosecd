@@ -66,16 +66,24 @@ fn render(shell: Shell, profile: &ProjectProfile) -> Result<String> {
             ));
         }
         project::reject_control_chars("enter command", cmd)?;
-        // Put the command on its own line inside a current-shell group so
-        // trailing comments (`#`), semicolons (`;`), or background `&` cannot
-        // disable or break the failure warning.
+        // Quote the command and parse it in isolation so a `#` comment, a
+        // trailing `\`, unbalanced quotes/braces, or a heredoc cannot break
+        // the surrounding script (which would drop the exports above it) or
+        // escape the failure warning. It still runs in the current shell:
+        // bash/zsh via `eval --`, fish via `source` reading the piped text.
         let guarded = match shell {
-            Shell::Fish => format!(
-                "{cmd}\nor echo \"overdosecd: enter command failed (status $status)\" >&2\n"
-            ),
-            Shell::Bash | Shell::Zsh => format!(
-                "{{\n{cmd}\n}} || printf 'overdosecd: enter command failed (status %s)\\n' \"$?\" >&2\n"
-            ),
+            Shell::Fish => {
+                let quoted = fish_quote(cmd);
+                format!(
+                    "printf '%s\\n' {quoted} | source\nor echo \"overdosecd: enter command failed (status $status)\" >&2\n"
+                )
+            }
+            Shell::Bash | Shell::Zsh => {
+                let quoted = bash_quote(cmd);
+                format!(
+                    "eval -- {quoted} || printf 'overdosecd: enter command failed (status %s)\\n' \"$?\" >&2\n"
+                )
+            }
         };
         out.push_str(&guarded);
     }
@@ -168,7 +176,7 @@ mod tests {
         );
         assert!(
             code.contains(
-                "{\necho entered\n} || printf 'overdosecd: enter command failed (status %s)"
+                "eval -- 'echo entered' || printf 'overdosecd: enter command failed (status %s)"
             ),
             "a failing command warns instead of failing the jump: {code}"
         );
@@ -183,26 +191,42 @@ mod tests {
             "fish escaping: {code}"
         );
         assert!(
-            code.contains("echo entered\nor echo \"overdosecd: enter command failed"),
+            code.contains(
+                "printf '%s\\n' 'echo entered' | source\nor echo \"overdosecd: enter command failed"
+            ),
             "{code}"
         );
     }
 
     #[test]
     fn enter_guard_survives_comments_semicolons_background_and_refuses_empty() {
-        for cmd in ["false # note", "echo ok;", "true &"] {
+        for cmd in [
+            "false # note",
+            "echo ok;",
+            "true &",
+            "echo trailing \\",
+            "echo 'unbalanced",
+        ] {
             let p = ProjectProfile {
                 env: BTreeMap::new(),
                 enter_cmd: Some(cmd.to_owned()),
             };
             let bash = render(Shell::Bash, &p).expect("bash renders");
             assert!(
-                bash.starts_with(&format!("{{\n{cmd}\n}} || printf")),
+                bash.starts_with(&format!("eval -- {} || printf", bash_quote(cmd))),
                 "bash: {bash:?}"
+            );
+            assert_eq!(
+                bash.lines().count(),
+                1,
+                "the command must stay on one line: {bash:?}"
             );
             let fish = render(Shell::Fish, &p).expect("fish renders");
             assert!(
-                fish.starts_with(&format!("{cmd}\nor echo")),
+                fish.starts_with(&format!(
+                    "printf '%s\\n' {} | source\nor echo",
+                    fish_quote(cmd)
+                )),
                 "fish: {fish:?}"
             );
         }

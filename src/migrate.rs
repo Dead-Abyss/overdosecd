@@ -121,6 +121,17 @@ fn run_locked(
 
     let db_exists = fs::symlink_metadata(&db_path).is_ok();
     let json_exists = fs::symlink_metadata(&json_path).is_ok();
+    // An interrupted migration leaves a marker and a `migrated-*` backup
+    // with no live JSON and an empty (or missing) database. Report the
+    // recovery instead of pretending an empty index was already migrated or
+    // had nothing to migrate; a stale marker (populated database, or no
+    // backup to recover from) is cleaned up by `resolve_marker`.
+    if !json_exists
+        && fs::symlink_metadata(&marker).is_ok()
+        && let Some(backup) = resolve_marker(data_dir, &db_path)?
+    {
+        return Err(interrupted_error(&backup, &json_path));
+    }
     if db_exists {
         if !json_exists {
             return Ok(Outcome::AlreadyMigrated { db: db_path });
@@ -206,43 +217,77 @@ pub fn auto(data_dir: &Path) -> Result<Option<Outcome>> {
         })
         .map(Some);
     }
-    if fs::symlink_metadata(&marker).is_ok()
-        && let Some(backup) = interrupted_backup(data_dir)
-    {
+    if fs::symlink_metadata(&marker).is_ok() {
         let db = paths::sqlite_file(data_dir);
-        let empty =
-            fs::symlink_metadata(&db).is_err() || SqliteStore::new(db).is_empty().unwrap_or(true);
-        if empty {
-            return Err(Error::Storage(format!(
-                "an interrupted migration left no index; {} holds a migrated copy — rename it back to {} to recover (or remove it to start empty)",
-                backup.display(),
-                json.display()
-            )));
+        if let Some(backup) = resolve_marker(data_dir, &db)? {
+            return Err(interrupted_error(&backup, &json));
         }
     }
     Ok(None)
 }
 
+/// Decides what a leftover `projects.json.migrating` marker means.
+///
+/// Returns the `migrated-*` backup to restore when the index is empty (an
+/// interrupted migration); otherwise the marker is stale and is removed:
+/// either the database already holds projects (the migration landed and only
+/// the marker removal failed) or there is no backup to recover from.
+///
+/// Real database errors (a lock timeout, a symlinked database) propagate
+/// instead of being mistaken for an empty index.
+fn resolve_marker(data_dir: &Path, db: &Path) -> Result<Option<PathBuf>> {
+    let marker = marker_path(data_dir);
+    let Some(backup) = interrupted_backup(data_dir)? else {
+        let _ = fs::remove_file(&marker);
+        return Ok(None);
+    };
+    let empty =
+        fs::symlink_metadata(db).is_err() || SqliteStore::new(db.to_path_buf()).is_empty()?;
+    if empty {
+        return Ok(Some(backup));
+    }
+    let _ = fs::remove_file(&marker);
+    Ok(None)
+}
+
+/// The recovery message for an interrupted migration.
+fn interrupted_error(backup: &Path, json: &Path) -> Error {
+    Error::Storage(format!(
+        "an interrupted migration left no index; {} holds a migrated copy — rename it back to {} to recover (or remove it to start empty)",
+        backup.display(),
+        json.display()
+    ))
+}
+
 /// The newest `projects.json.migrated-*` sibling, if one exists.
-fn interrupted_backup(data_dir: &Path) -> Option<PathBuf> {
+///
+/// A directory read or metadata failure propagates (a missing directory means
+/// "no backup"); it must not be confused with "no backup exists", or
+/// `resolve_marker` would delete the only recovery pointer during a
+/// transient error.
+fn interrupted_backup(data_dir: &Path) -> Result<Option<PathBuf>> {
     let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
-    for entry in fs::read_dir(data_dir).ok()?.flatten() {
+    let entries = match fs::read_dir(data_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if !name.starts_with("projects.json.migrated-") {
             continue;
         }
         // Do not follow symlinks when scanning for recovery backups.
-        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+        if !entry.file_type()?.is_file() {
             continue;
         }
-        let Ok(modified) = entry.metadata().and_then(|metadata| metadata.modified()) else {
-            continue;
-        };
+        let modified = entry.metadata()?.modified()?;
         if newest.as_ref().is_none_or(|(when, _)| modified > *when) {
             newest = Some((modified, entry.path()));
         }
     }
-    newest.map(|(_, path)| path)
+    Ok(newest.map(|(_, path)| path))
 }
 
 #[cfg(test)]
@@ -490,6 +535,83 @@ mod tests {
         );
     }
 
+    #[test]
+    fn duplicate_ids_in_the_legacy_index_restore_the_json_and_fail() {
+        let dir = directory();
+        let first = project("alpha");
+        let mut duplicate = first.clone();
+        duplicate.path = PathBuf::from("/tmp/alpha-2");
+        write_json(dir.path(), &[first, duplicate]);
+
+        let err = run(dir.path()).expect_err("duplicate ids must fail");
+        assert!(err.to_string().contains("duplicate project id"), "{err}");
+        assert!(
+            paths::store_file(dir.path()).exists(),
+            "the legacy index must be restored for a retry"
+        );
+        assert!(
+            !paths::sqlite_file(dir.path()).exists(),
+            "no populated database may be left behind"
+        );
+        assert!(
+            !marker_path(dir.path()).exists(),
+            "the marker must be removed on failure"
+        );
+    }
+
+    #[test]
+    fn a_stale_marker_beside_a_populated_database_is_cleaned_up() {
+        let dir = directory();
+        write_json(dir.path(), &[project("alpha")]);
+        run(dir.path()).expect("migrate");
+        // Crash between the populated save and the marker removal.
+        fs::write(marker_path(dir.path()), b"migrating\n").expect("stale marker");
+
+        assert!(
+            auto(dir.path()).expect("auto is quiet").is_none(),
+            "a populated database is not an interrupted migration"
+        );
+        assert!(
+            !marker_path(dir.path()).exists(),
+            "the stale marker must be removed"
+        );
+    }
+
+    #[test]
+    fn a_marker_with_no_backup_is_cleaned_up() {
+        let dir = directory();
+        fs::write(marker_path(dir.path()), b"migrating\n").expect("stale marker");
+        assert!(auto(dir.path()).expect("auto is quiet").is_none());
+        assert!(!marker_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn manual_migrate_reports_an_interrupted_migration_instead_of_already_migrated() {
+        let dir = directory();
+        let backup = paths::sibling_backup(&paths::store_file(dir.path()), "migrated");
+        fs::write(&backup, "[]").expect("write backup");
+        fs::write(marker_path(dir.path()), b"migrating\n").expect("marker");
+        SqliteStore::new(paths::sqlite_file(dir.path()))
+            .save(&[])
+            .expect("schema-only database");
+
+        for err in [
+            run(dir.path()).expect_err("manual run reports recovery"),
+            auto(dir.path()).expect_err("auto reports recovery"),
+        ] {
+            let rendered = err.to_string();
+            assert!(rendered.contains("interrupted"), "{rendered}");
+            assert!(
+                rendered.contains(&backup.display().to_string()),
+                "{rendered}"
+            );
+        }
+        assert!(
+            marker_path(dir.path()).exists(),
+            "the recovery marker stays until the user restores or removes the backup"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn migration_refuses_dangling_json_and_marker_symlinks_and_writes_private_marker() {
@@ -537,6 +659,6 @@ mod tests {
         fs::write(&target, "[]").unwrap();
         let backup = paths::sibling_backup(&paths::store_file(dir4.path()), "migrated");
         std::os::unix::fs::symlink(&target, &backup).unwrap();
-        assert_eq!(interrupted_backup(dir4.path()), None);
+        assert_eq!(interrupted_backup(dir4.path()).expect("scan"), None);
     }
 }

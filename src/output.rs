@@ -166,7 +166,7 @@ cd() {
   # non-zero hook would make a successful `cd` look failed to `set -e` and
   # `&&` chains.
   builtin cd "$@" || return
-  command overdosecd hook
+  command overdosecd hook || true
   return 0
 }
 "#;
@@ -296,6 +296,23 @@ ocd() {{
         builtin cd -- "$target" || return 1{enter}
         return 0
         ;;
+      goto)
+        # `ocd goto <name>` jumps, matching a plain query; `ocd --cmd goto`
+        # and raw `overdosecd goto` stay print-only for scripts. Flags after
+        # `goto` (`--help`, `--no-track`, `--confident`, `--`) pass through;
+        # only a plain word gets the `--` guard (a `-name` needs its own `--`).
+        shift
+        case "${{1:-}}" in
+          --help|-h|--version|-V)
+            command overdosecd goto ${{track:+"$track"}} "$@"
+            return $?
+            ;;
+          -*) target="$(command overdosecd goto ${{track:+"$track"}} "$@")" || return 1 ;;
+          *) target="$(command overdosecd goto ${{track:+"$track"}} -- "$@")" || return 1 ;;
+        esac
+        builtin cd -- "$target" || return 1{enter}
+        return 0
+        ;;
       {commands})
         command overdosecd "$@"
         return $?
@@ -306,6 +323,19 @@ ocd() {{
       ui|--ui)
         shift
         target="$(command overdosecd ui "$track" "$@")" || return 1
+        builtin cd -- "$target" || return 1{enter}
+        return 0
+        ;;
+      goto)
+        shift
+        case "${{1:-}}" in
+          --help|-h|--version|-V)
+            command overdosecd goto "$track" "$@"
+            return $?
+            ;;
+          -*) target="$(command overdosecd goto "$track" "$@")" || return 1 ;;
+          *) target="$(command overdosecd goto "$track" -- "$@")" || return 1 ;;
+        esac
         builtin cd -- "$target" || return 1{enter}
         return 0
         ;;
@@ -340,26 +370,29 @@ const BASH_COMPLETION: &str = r#"
 # Jump-query completion: subcommands for the first word, then names, aliases,
 # and tags from `overdosecd complete`.
 _ocd() {
-  local current candidate start=1 repo prefix line_prefix
-  current="${COMP_WORDS[COMP_CWORD]}"
+  local current candidate start=1 repo prefix line_prefix quoted
+  # Callers may run with a custom IFS (or `set -u`): restore the default
+  # word-splitting for `compgen`, and treat unset array slots as empty.
+  local IFS=$' \t\n'
+  current="${COMP_WORDS[COMP_CWORD]:-}"
   COMPREPLY=()
 
-  if [ "${COMP_WORDS[1]}" = "--cmd" ]; then
+  if [ "${COMP_WORDS[1]:-}" = "--cmd" ]; then
     if [ "$COMP_CWORD" -eq 2 ]; then
       COMPREPLY=($(compgen -W "%COMMANDS%" -- "$current"))
     fi
     return
   fi
 
-  if [ "${COMP_WORDS[1]}" = "--no-track" ]; then
+  if [ "${COMP_WORDS[1]:-}" = "--no-track" ]; then
     start=2
   fi
 
   # Default COMP_WORDBREAKS splits `repo:branch` on `:`, so `ocd repo:<TAB>`
   # arrives as `(ocd repo :)` and `ocd repo:fi<TAB>` as `(ocd repo : fi)`.
   # Readline inserts only the part after `:`, so strip `${repo}:` from replies.
-  if [ "${COMP_WORDS[start + 1]}" = ":" ] && { [ "$COMP_CWORD" -eq $((start + 1)) ] || [ "$COMP_CWORD" -eq $((start + 2)) ]; }; then
-    repo="${COMP_WORDS[start]}"
+  if [ "${COMP_WORDS[start + 1]:-}" = ":" ] && { [ "$COMP_CWORD" -eq $((start + 1)) ] || [ "$COMP_CWORD" -eq $((start + 2)) ]; }; then
+    repo="${COMP_WORDS[start]:-}"
     if [ "$COMP_CWORD" -eq $((start + 1)) ]; then
       prefix="${repo}:"
     else
@@ -371,7 +404,10 @@ _ocd() {
         while IFS= read -r candidate; do
           case "$candidate" in
             "${repo}:"*)
-              COMPREPLY+=("${candidate#"${repo}:"}")
+              # Readline pastes COMPREPLY verbatim: quote metacharacters and
+              # spaces so a hostile branch name cannot run shell code.
+              printf -v quoted '%q' "${candidate#"${repo}:"}"
+              COMPREPLY+=("$quoted")
               ;;
           esac
         done < <(command overdosecd complete -- "$prefix")
@@ -380,7 +416,7 @@ _ocd() {
     esac
   fi
 
-  if [ "${COMP_WORDS[1]}" = "--no-track" ] && [ "$COMP_CWORD" -eq 2 ]; then
+  if [ "${COMP_WORDS[1]:-}" = "--no-track" ] && [ "$COMP_CWORD" -eq 2 ]; then
     case "$current" in
       -*)
         COMPREPLY=($(compgen -W "--ui" -- "$current"))
@@ -388,7 +424,8 @@ _ocd() {
       *)
         COMPREPLY=($(compgen -W "ui" -- "$current"))
         while IFS= read -r candidate; do
-          COMPREPLY+=("$candidate")
+          printf -v quoted '%q' "$candidate"
+          COMPREPLY+=("$quoted")
         done < <(command overdosecd complete -- "$current")
         ;;
     esac
@@ -398,13 +435,14 @@ _ocd() {
   if [ "$COMP_CWORD" -eq 1 ]; then
     case "$current" in
       -*)
-        COMPREPLY=($(compgen -W "--cmd --no-track" -- "$current"))
+        COMPREPLY=($(compgen -W "--cmd --no-track --ui --help -h --version -V" -- "$current"))
         return
         ;;
     esac
     COMPREPLY=($(compgen -W "%COMMANDS%" -- "$current"))
     while IFS= read -r candidate; do
-      COMPREPLY+=("$candidate")
+      printf -v quoted '%q' "$candidate"
+      COMPREPLY+=("$quoted")
     done < <(command overdosecd complete -- "$current")
   fi
 }
@@ -440,7 +478,7 @@ _ocd() {
     fi
   elif (( CURRENT == 2 )); then
     if [[ "$current" == -* ]]; then
-      candidates=(--cmd --no-track)
+      candidates=(--cmd --no-track --ui --help -h --version -V)
     else
       candidates+=(%COMMANDS%)
       candidates+=(${(f)"$(command overdosecd complete -- "$current")"})
@@ -518,6 +556,29 @@ function ocd
                 builtin cd -- $target
                 or return 1{enter}
                 return 0
+            case goto
+                # `ocd goto <name>` jumps; flags after `goto` pass through,
+                # only a plain word gets the `--` guard.
+                set -l gargs $argv[2..-1]
+                if test (count $gargs) -ge 1
+                    switch "$gargs[1]"
+                        case --help -h --version -V
+                            command overdosecd goto $gargs
+                            return $status
+                    end
+                end
+                if test (count $gargs) -ge 1; and string match -q -- "-*" "$gargs[1]"
+                    set -l target (command overdosecd goto $gargs)
+                    or return 1
+                    builtin cd -- $target
+                    or return 1{enter}
+                else
+                    set -l target (command overdosecd goto -- $gargs)
+                    or return 1
+                    builtin cd -- $target
+                    or return 1{enter}
+                end
+                return 0
             case {commands}
                 command overdosecd $argv
                 return $status
@@ -529,6 +590,27 @@ function ocd
                 or return 1
                 builtin cd -- $target
                 or return 1{enter}
+                return 0
+            case goto
+                set -l gargs $argv[2..-1]
+                if test (count $gargs) -ge 1
+                    switch "$gargs[1]"
+                        case --help -h --version -V
+                            command overdosecd goto $track $gargs
+                            return $status
+                    end
+                end
+                if test (count $gargs) -ge 1; and string match -q -- "-*" "$gargs[1]"
+                    set -l target (command overdosecd goto $track $gargs)
+                    or return 1
+                    builtin cd -- $target
+                    or return 1{enter}
+                else
+                    set -l target (command overdosecd goto $track -- $gargs)
+                    or return 1
+                    builtin cd -- $target
+                    or return 1{enter}
+                end
                 return 0
         end
     end
@@ -566,13 +648,13 @@ end
 const FISH_COMPLETION: &str = r#"
 # Jump-query completion: subcommands for the first word, then names, aliases,
 # and tags from `overdosecd complete`.
-complete -c ocd -f -n 'test (count (commandline -opc)) -eq 1' -a '%COMMANDS% --cmd'
+complete -c ocd -f -n 'test (count (commandline -opc)) -eq 1; and not string match -q -- "-*" (commandline -ct)' -a '%COMMANDS% --cmd'
 complete -c ocd -f -n 'test (count (commandline -opc)) -eq 1; and not string match -q -- "-*" (commandline -ct)' -a '(command overdosecd complete -- (commandline -ct))'
-complete -c ocd -f -n 'set -l opc (commandline -opc); test (count $opc) -eq 1; and string match -q -- "-*" (commandline -ct)' -a '--cmd --no-track'
-complete -c ocd -f -n 'set -l opc (commandline -opc); test (count $opc) -eq 2; and test $opc[2] = --cmd' -a '%COMMANDS%'
-complete -c ocd -f -n 'set -l opc (commandline -opc); test (count $opc) -eq 2; and test $opc[2] = --no-track; and string match -q -- "-*" (commandline -ct)' -a '--ui'
-complete -c ocd -f -n 'set -l opc (commandline -opc); test (count $opc) -eq 2; and test $opc[2] = --no-track; and not string match -q -- "-*" (commandline -ct)' -a 'ui'
-complete -c ocd -f -n 'set -l opc (commandline -opc); test (count $opc) -eq 2; and test $opc[2] = --no-track; and not string match -q -- "-*" (commandline -ct)' -a '(command overdosecd complete -- (commandline -ct))'
+complete -c ocd -f -n 'set -l opc (commandline -opc); test (count $opc) -eq 1; and string match -q -- "-*" (commandline -ct)' -a '%COMMANDS% --cmd --no-track --ui --help -h --version -V'
+complete -c ocd -f -n 'set -l opc (commandline -opc); test (count $opc) -eq 2; and test "$opc[2]" = --cmd' -a '%COMMANDS%'
+complete -c ocd -f -n 'set -l opc (commandline -opc); test (count $opc) -eq 2; and test "$opc[2]" = --no-track; and string match -q -- "-*" (commandline -ct)' -a '--ui'
+complete -c ocd -f -n 'set -l opc (commandline -opc); test (count $opc) -eq 2; and test "$opc[2]" = --no-track; and not string match -q -- "-*" (commandline -ct)' -a 'ui'
+complete -c ocd -f -n 'set -l opc (commandline -opc); test (count $opc) -eq 2; and test "$opc[2]" = --no-track; and not string match -q -- "-*" (commandline -ct)' -a '(command overdosecd complete -- (commandline -ct))'
 "#;
 
 /// Replaces a home prefix with `~` for display, escaping anything a terminal
@@ -1134,6 +1216,11 @@ pub fn format_doctor(
                 role(Role::Bad, "permissions:"),
                 shorten_home(path, home)
             )),
+            Issue::SidecarPermissions { path, mode } => out.push_str(&format!(
+                "  - {} {} is mode {mode:04o} (expected 0600)\n",
+                role(Role::Bad, "permissions:"),
+                shorten_home(path, home)
+            )),
             Issue::RelativePath { name, path } => out.push_str(&format!(
                 "  - {} `{}` -> {} (stored path must be absolute)\n",
                 role(Role::Bad, "relative path:"),
@@ -1185,7 +1272,7 @@ pub fn format_doctor(
         hints.push("`--fix` repairs stale projects interactively".to_owned());
     }
     if projects > 0 {
-        hints.push("`--refresh` updates stored git remotes".to_owned());
+        hints.push("`--refresh` updates stored metadata".to_owned());
     }
     if !hints.is_empty() {
         out.push_str(&format!(
@@ -1285,7 +1372,15 @@ mod tests {
             assert!(script.contains(&format!("enter {word} -- \"$target\"")));
             assert!(script.contains("complete -- \"$current\""));
             assert!(script.contains("builtin cd \"$@\" || return"));
-            assert!(script.contains("command overdosecd hook\n  return 0"));
+            assert!(script.contains("command overdosecd hook || true\n  return 0"));
+            assert!(
+                script.contains("goto)")
+                    && script.contains(r#"case "${1:-}" in"#)
+                    && script.contains(
+                        r#"target="$(command overdosecd goto ${track:+"$track"} -- "$@")""#
+                    ),
+                "{shell:?} must cd for `ocd goto <name>` and pass flags through"
+            );
         }
 
         let fish = init_script(
@@ -1497,7 +1592,7 @@ mod tests {
             );
             assert_eq!(
                 with_enter.matches("command overdosecd enter").count(),
-                7,
+                9,
                 "{shell:?} should attach enter to every jump branch"
             );
         }
@@ -1521,13 +1616,14 @@ mod tests {
         );
         assert_eq!(
             fish_enter.matches("command overdosecd enter fish").count(),
-            7,
-            "fish should attach enter to every jump branch"
+            11,
+            "fish should attach enter to every jump branch (goto has flag/plain branches)"
         );
 
         let bash = init_script(Shell::Bash, HookSettings::default());
         assert!(bash.contains(r#"line_prefix="${COMP_LINE:0:COMP_POINT}""#));
-        assert!(bash.contains(r#"COMPREPLY+=("${candidate#"${repo}:"}")"#));
+        assert!(bash.contains(r#"printf -v quoted '%q' "${candidate#"${repo}:"}""#));
+        assert!(bash.contains(r#"printf -v quoted '%q' "$candidate""#));
     }
 
     #[test]
@@ -1615,7 +1711,7 @@ mod tests {
         assert!(rendered.contains("stale: `gone` -> /tmp/gone"));
         assert!(rendered.contains("quarantine: /data/projects.json.corrupt-1"));
         assert!(rendered.contains("`--fix` repairs stale projects"));
-        assert!(rendered.contains("`--refresh` updates stored git remotes"));
+        assert!(rendered.contains("`--refresh` updates stored metadata"));
     }
 
     #[test]

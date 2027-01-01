@@ -93,6 +93,18 @@ class Screen:
     def lines(self):
         return ["".join(row).rstrip() for row in self.grid]
 
+    def resize(self, rows, cols):
+        """Keep the emulated geometry in step with the pty after TIOCSWINSZ."""
+        grid = [[" "] * cols for _ in range(rows)]
+        for row in range(min(rows, self.rows)):
+            for col in range(min(cols, self.cols)):
+                grid[row][col] = self.grid[row][col]
+        self.rows = rows
+        self.cols = cols
+        self.grid = grid
+        self.row = min(self.row, rows - 1)
+        self.col = min(self.col, cols - 1)
+
     def _escape_end(self, text, start):
         """The index just past the escape sequence at `start`, or None when
         the sequence is not complete yet."""
@@ -163,12 +175,19 @@ class Harness:
         env["XDG_CONFIG_HOME"] = self.config
         env["NO_COLOR"] = "1"
         env["PATH"] = os.path.dirname(self.binary) + os.pathsep + env["PATH"]
-        # The harness's own pty is not a multiplexer pane: scrub the session's
-        # multiplexer variables so mouse `auto` resolves the same way it would
-        # in a plain terminal.
-        for key in list(env):
-            if key in ("TMUX", "TMUX_PANE", "ZELLIJ", "STY"):
-                env.pop(key)
+        # Scrub host state that would change the picker's behavior (a real
+        # config/theme/color override) and the session's multiplexer variables
+        # so mouse `auto` resolves the same way it would in a plain terminal.
+        for key in (
+            "OVERDOSECD_CONFIG",
+            "OVERDOSECD_COLOR",
+            "OVERDOSECD_THEME",
+            "TMUX",
+            "TMUX_PANE",
+            "ZELLIJ",
+            "STY",
+        ):
+            env.pop(key, None)
         return env
 
     def add(self, path):
@@ -273,17 +292,8 @@ class Harness:
         answered_at = 0
         reply_prefix = prefix_cursor_reply
 
-        def pump(wait):
-            nonlocal pty_bytes, answered_at, reply_prefix
-            ready, _, _ = select.select([fd], [], [], wait)
-            if not ready:
-                return
-            try:
-                chunk = os.read(fd, 65536)
-            except OSError:
-                return
-            pty_bytes += chunk
-            self.screen.feed(chunk)
+        def respond():
+            nonlocal answered_at, reply_prefix
             if not answer_queries:
                 return
             # A real terminal answers every cursor-position query with the
@@ -303,6 +313,36 @@ class Harness:
                     reply_prefix = b""
                 except OSError:
                     return
+
+        def pump(wait):
+            nonlocal pty_bytes
+            ready, _, _ = select.select([fd], [], [], wait)
+            if not ready:
+                return
+            # Drain everything currently queued, not just one chunk: a frame
+            # split across reads (or a cursor query after a resize) would
+            # otherwise sit unread until the next pump call, which raced the
+            # snapshot/resize assertions.
+            while True:
+                try:
+                    chunk = os.read(fd, 65536)
+                except OSError:
+                    return
+                if not chunk:
+                    return
+                pty_bytes += chunk
+                self.screen.feed(chunk)
+                respond()
+                ready, _, _ = select.select([fd], [], [], 0)
+                if not ready:
+                    return
+
+        def send_signal():
+            try:
+                pump(0.2)
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
 
         status = None
 
@@ -326,28 +366,31 @@ class Harness:
 
             rows, cols = resize
             fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+            self.screen.resize(rows, cols)
             time.sleep(0.3)
-            pump(0.2)
+            pump(0.5)
+
+        if status is None and signal_at == 0:
+            send_signal()
 
         if status is None:
             try:
                 for index, key in enumerate(keys):
                     os.write(fd, key)
                     time.sleep(0.45)
+                    # Drain regularly so output never backs up and a resize
+                    # query is answered promptly.
+                    pump(0.1)
                     if snapshot_at is not None and index + 1 == snapshot_at:
                         pump(0.3)
                         self.snapshot = self.screen.lines()
+                    if signal_at is not None and index + 1 == signal_at:
+                        send_signal()
             except OSError as err:
                 # A dead/broken pty would otherwise silently drop every later
                 # key and fail the scenario much later with an unrelated
                 # assertion; record the real reason instead.
                 return None, f"WRITE FAILED: {err}", pty_bytes
-            if signal_at is not None:
-                try:
-                    pump(0.2)
-                    os.kill(pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
 
         deadline = time.time() + timeout
         while status is None and time.time() < deadline:
@@ -687,6 +730,22 @@ class Harness:
             self.screen_has("half-page moves", self.snapshot),
             "\n".join(self.snapshot or []),
         )
+        self.check(
+            "help lines past the viewport are hidden until scrolled",
+            not self.screen_has("answer a confirmation", self.snapshot),
+            "\n".join(self.snapshot or []),
+        )
+
+        # Scrolling reaches the tail of the 16-line help overlay.
+        self.setup()
+        code, _, _ = self.run(
+            [binary, "ui"], [b"\t", b"?", b"G", b"\x03"], snapshot_at=3
+        )
+        self.check(
+            "help scrolls to the last lines",
+            self.screen_has("answer a confirmation", self.snapshot),
+            "\n".join(self.snapshot or []),
+        )
 
         # The wrapper's jump semantics: a confident prefix jumps straight
         # through, a fuzzy-only query opens the picker prefilled, and
@@ -788,7 +847,17 @@ class Harness:
         for label, shell, command in [
             ("bash bare ocd", "bash", 'eval "$(overdosecd init bash)"; ocd; pwd'),
             ("bash ocd --ui", "bash", 'eval "$(overdosecd init bash)"; ocd --ui; pwd'),
+            (
+                "bash ocd goto jumps",
+                "bash",
+                'eval "$(overdosecd init bash)"; ocd goto alpha; pwd',
+            ),
             ("zsh bare ocd", "zsh", 'eval "$(overdosecd init zsh)"; ocd; pwd'),
+            (
+                "zsh ocd goto jumps",
+                "zsh",
+                'eval "$(overdosecd init zsh)"; ocd goto alpha; pwd',
+            ),
         ]:
             self.setup()
             code, out, _ = self.run(command, [b"\r"], cwd=self.root, shell=shell)
@@ -922,7 +991,10 @@ def main():
         parser.error(f"{binary} does not exist; build it first")
 
     harness = Harness(binary)
-    harness.smoke()
+    try:
+        harness.smoke()
+    finally:
+        shutil.rmtree(harness.root, ignore_errors=True)
 
     print()
     if harness.failures:

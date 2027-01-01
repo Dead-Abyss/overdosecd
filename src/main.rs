@@ -68,7 +68,17 @@ fn main() {
 /// Only `doctor` reports anything but `0`; everything else either succeeds or
 /// fails with an [`Error`].
 fn run(cli: Cli) -> Result<i32> {
-    let data_dir = paths::resolve_data_dir(cli.data_dir.as_deref())?;
+    // The cd hook and `enter` run inside every shell prompt/jump: a bad
+    // `--data-dir`/`$OVERDOSECD_DATA_DIR` or unset `$HOME` warns once and
+    // exits 0 instead of aborting the user's `cd` (or a `set -e` script).
+    let data_dir = match paths::resolve_data_dir(cli.data_dir.as_deref()) {
+        Ok(dir) => dir,
+        Err(err) if matches!(cli.command, Command::Hook | Command::Enter { .. }) => {
+            let _ = output::print_stderr_line(&format!("overdosecd: {err}"));
+            return Ok(0);
+        }
+        Err(err) => return Err(err),
+    };
 
     let location = config::locate(config::env_path(), config::platform_path());
     let (config, config_status) = config::load_status(&location);
@@ -162,9 +172,10 @@ fn run(cli: Cli) -> Result<i32> {
         // deliberately falls back to defaults on a broken config.
         Command::Complete { prefix } => {
             let defaults = config::Matching::default();
-            let matching = config
-                .as_ref()
-                .map_or_else(|_| &defaults, |cfg| &cfg.matching);
+            let matching = match config.as_ref() {
+                Ok(cfg) => &cfg.matching,
+                Err(_) => &defaults,
+            };
             cmd_complete(&store, &prefix, &MatcherConfig::from(matching)).map(|()| 0)
         }
         // The hook runs on every `cd`; it is silent on success and always
@@ -317,8 +328,13 @@ fn cmd_list(store: &SqliteStore, args: ListArgs) -> Result<()> {
         project::push_unique(&mut tags, &clean);
     }
 
-    // `list` shows no notes or profiles: the lean load skips both columns.
-    let mut projects = store.load_lean()?;
+    // `list --json` exports the whole index (notes and profiles included);
+    // the plain table shows neither, so it keeps the lean load.
+    let mut projects = if args.json {
+        store.load()?
+    } else {
+        store.load_lean()?
+    };
     if let Some(cutoff) = since {
         projects.retain(|project| project.last_used_at.is_some_and(|when| when >= cutoff));
     }
@@ -342,9 +358,10 @@ fn cmd_list(store: &SqliteStore, args: ListArgs) -> Result<()> {
 
     // One existence check per project per run: the flags decide both the
     // default hiding (missing directories are dropped) and the `!` markers.
+    // A relative row is probed against `$PWD`, so it counts as missing.
     let missing: Vec<bool> = projects
         .iter()
-        .map(|project| !project.path.exists())
+        .map(|project| !project::is_live(&project.path))
         .collect();
 
     let (visible, visible_missing): (Vec<Project>, Vec<bool>) = projects
@@ -503,7 +520,7 @@ fn worktree_completion_candidates(
     let Ok(found) = matcher::best(repo_trimmed, projects, matching) else {
         return Vec::new();
     };
-    if !found.all_confident() || !found.path.exists() {
+    if !found.all_confident() || !found.path.is_absolute() || !found.path.exists() {
         return Vec::new();
     }
 
@@ -772,6 +789,12 @@ fn previous_project_indices(projects: &[Project], current_id: Option<&str>) -> V
 /// The path of the project's checkout or sibling worktree on `branch`, read
 /// live: the current checkout first, then the registered siblings.
 fn worktree_for(project: &Path, branch: &str) -> Option<PathBuf> {
+    // Never probe `$PWD` on a planted relative row: `git_dir(".")` would
+    // resolve against the current directory and hand back an absolute
+    // sibling worktree path that then passes the jump guard.
+    if !project.is_absolute() {
+        return None;
+    }
     let git_dir = git::git_dir(project)?;
     if matches!(
         git::current_branch_in(&git_dir),
@@ -857,7 +880,9 @@ fn cmd_info(
             "no".to_owned()
         },
     ));
-    if let Some(git_dir) = git::git_dir(&project.path) {
+    if project.path.is_absolute()
+        && let Some(git_dir) = git::git_dir(&project.path)
+    {
         rows.push(("git:", theme::active().paint(theme::Role::Good, "yes")));
         let branch = git::current_branch_in(&git_dir)
             .map(git::Branch::label)
@@ -1004,9 +1029,12 @@ fn cmd_rename(
             return Err(Error::NoLongerIndexed(current_name));
         }
 
+        // Match doctor's and the matcher's case fold, not ASCII-only: names
+        // differing only in non-ASCII case collide too.
+        let lowered = new.to_lowercase();
         let collision = projects
             .iter()
-            .find(|project| project.id != id && project.name.eq_ignore_ascii_case(&new))
+            .find(|project| project.id != id && project.name.to_lowercase() == lowered)
             .map(|project| project.path.clone());
 
         if let Some(path) = &collision
@@ -1067,12 +1095,11 @@ fn cmd_note(
 ) -> Result<()> {
     match action {
         NoteCommand::List { project } => {
-            let (id, name) = resolve_id(store, &project, matching, debug)?;
+            // The notes live in the full load; resolve against it once
+            // instead of loading the index lean and then full.
             let projects = store.load()?;
-            let found = projects
-                .iter()
-                .find(|project| project.id == id)
-                .ok_or(Error::NoLongerIndexed(name))?;
+            let found_index = resolve(&projects, &project, matching, debug)?.index;
+            let found = &projects[found_index];
             if found.notes.is_empty() {
                 return output::print_line(&format!(
                     "no notes on `{}`",
@@ -1127,12 +1154,10 @@ fn cmd_profile(
 ) -> Result<()> {
     match action {
         ProfileCommand::Show { project } => {
-            let (id, name) = resolve_id(store, &project, matching, debug)?;
+            // The profile lives in the full load; resolve against it once.
             let projects = store.load()?;
-            let found = projects
-                .iter()
-                .find(|project| project.id == id)
-                .ok_or(Error::NoLongerIndexed(name))?;
+            let found_index = resolve(&projects, &project, matching, debug)?.index;
+            let found = &projects[found_index];
             if found.env.is_empty() && found.enter_cmd.is_none() {
                 return output::print_line(&format!(
                     "no profile on `{}`",
@@ -1177,23 +1202,23 @@ fn cmd_profile(
                 output::print_line(&message)
             }
             ProfileEnvCommand::Remove { project, key } => {
-                if !enter::valid_env_name(&key) {
-                    return Err(Error::InvalidValue(format!(
-                        "`{}` is not a valid environment variable name",
-                        sanitize::text(&key)
-                    )));
-                }
+                // Removing does not export anything: a key flagged as
+                // `InvalidEnvKey` by `doctor` must stay removable, so the
+                // identifier check stays on `add` only. The key is escaped
+                // wherever it is echoed back.
                 let (id, name) = resolve_id(store, &project, matching, debug)?;
                 let message = store.update(move |projects| {
                     let found = project::revalidate(projects, &id, name)?;
                     if found.env.remove(&key).is_none() {
                         return Err(Error::InvalidValue(format!(
-                            "`{key}` is not set on `{}`",
+                            "`{}` is not set on `{}`",
+                            sanitize::text(&key),
                             sanitize::text(&found.name)
                         )));
                     }
                     Ok(format!(
-                        "removed {key} from `{}`",
+                        "removed {} from `{}`",
+                        sanitize::text(&key),
                         sanitize::text(&found.name)
                     ))
                 })?;
@@ -1281,7 +1306,10 @@ fn cmd_import(store: &SqliteStore, args: ImportArgs) -> Result<()> {
         rows.extend(import::preview(&plan)?);
         // Same order and table as a `list` run would show afterwards.
         sort_projects(&mut rows, None);
-        let missing: Vec<bool> = rows.iter().map(|project| !project.path.exists()).collect();
+        let missing: Vec<bool> = rows
+            .iter()
+            .map(|project| !project::is_live(&project.path))
+            .collect();
         let width = output::terminal_width();
         output::print(&output::format_projects_with_missing(
             &rows,
@@ -1407,7 +1435,7 @@ fn cmd_doctor(
         let snapshot = store.load_lean()?;
         let detected: Vec<_> = snapshot
             .iter()
-            .filter(|project| project.path.exists())
+            .filter(|project| project::is_live(&project.path))
             .map(|project| {
                 (
                     project.id.clone(),
@@ -1467,7 +1495,11 @@ fn cmd_doctor(
         Err(err) => return Err(err),
     };
 
-    if args.fix && projects.iter().any(|project| !project.path.exists()) {
+    if args.fix
+        && projects
+            .iter()
+            .any(|project| project.path.is_absolute() && !project::is_live(&project.path))
+    {
         if !io::stdin().is_terminal() {
             return Err(Error::FixRequiresTerminal);
         }
@@ -1710,5 +1742,14 @@ mod tests {
         );
         assert!(worktree_completion_candidates(&projects, ":main", &matching).is_empty());
         assert!(worktree_completion_candidates(&projects, "repo:m\u{1b}", &matching).is_empty());
+
+        let relative = vec![Project::for_test("repo", ".")];
+        assert!(worktree_completion_candidates(&relative, "repo:", &matching).is_empty());
+    }
+
+    #[test]
+    fn worktree_for_refuses_relative_rows() {
+        assert!(worktree_for(Path::new("."), "main").is_none());
+        assert!(worktree_for(Path::new("rel/dir"), "main").is_none());
     }
 }

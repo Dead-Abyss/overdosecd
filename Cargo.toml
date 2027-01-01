@@ -12,7 +12,7 @@ categories = ["command-line-utilities"]
 # `cargo install` needs the binary, its README, and the changes; the test
 # suite, scripts, and CI files are repository material only. `benches/` stays
 # because the manifest declares that target.
-exclude = ["/tests", "/scripts", "/.github", "/.opencodereview", "/deny.toml", "/AGENTS.md", "/plan.md"]
+exclude = ["/tests", "/scripts", "/.github", "/.opencodereview", "/deny.toml", "/AGENTS.md", "/plan.md", "/.gitignore", "/.gitattributes", "/rustfmt.toml"]
 
 [dependencies]
 chrono = { version = "0.4", features = ["serde"] }
@@ -29,8 +29,9 @@ thiserror = "2"
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 unicode-width = "0.2.2"
 
-# The crate is Linux-only; `flock(2)` for the cd hook's visit counter is the
-# one libc call in the runtime path (tests also use it for `setsid`).
+# The crate is Linux-only; libc supplies open flags (`O_NOFOLLOW`,
+# `O_NONBLOCK`), `flock(2)`, signal constants, and `access(2)` (tests also use
+# it for `setsid`/`mkfifo`).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

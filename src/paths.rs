@@ -66,6 +66,28 @@ pub fn refuse_symlink(path: &Path, kind: &'static str) -> Result<()> {
     }
 }
 
+/// Refuses an existing store file that is not a regular file.
+///
+/// Beyond symlinks, a FIFO, socket, device, or directory at `projects.db` or a
+/// sidecar makes SQLite fall back to a blocking `O_RDONLY` open (a read-only
+/// FIFO hangs every command, including `cd` and TAB completion). A missing
+/// file is fine.
+pub fn refuse_non_regular(path: &Path, kind: &'static str) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(Error::SymlinkedPath {
+            kind,
+            path: path.to_path_buf(),
+        }),
+        Ok(metadata) if !metadata.file_type().is_file() => Err(Error::Storage(format!(
+            "refusing to use a non-regular file for the {kind}: {} (move it aside and let overdosecd recreate it)",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// A sibling name `name.<tag>-<stamp>[-N]` that does not exist yet.
 ///
 /// Quarantine (`projects.json.corrupt-…`), JSON migration

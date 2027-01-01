@@ -280,6 +280,10 @@ impl Cache {
     /// Whether the cache is old enough to refresh in the background.
     pub fn is_stale(&self, ttl_hours: u32, now: DateTime<Utc>) -> bool {
         let age = now.signed_duration_since(self.scanned_at);
+        // A future timestamp (clock skew, hand-edited cache) is never fresh.
+        if age.num_seconds() < 0 {
+            return true;
+        }
         age.num_hours() >= i64::from(ttl_hours.max(1))
     }
 }
@@ -296,11 +300,12 @@ pub fn load_cache(path: &Path) -> Option<Cache> {
     if cache.version != CACHE_VERSION {
         return None;
     }
-    // Clamp future timestamps (clock skew, hand-edited cache) so a bogus
-    // `scanned_at` cannot make the cache stay fresh forever.
-    let now = Utc::now();
-    if cache.scanned_at > now {
-        cache.scanned_at = now;
+    // A future timestamp (clock skew, hand-edited cache) must not freeze the
+    // cache: clamping it to "now" made `is_stale` compute age = 0 forever.
+    // Move it to the epoch instead, so the rows stay usable now and the next
+    // scan refreshes the cache.
+    if cache.scanned_at > Utc::now() {
+        cache.scanned_at = DateTime::UNIX_EPOCH;
     }
     // A cache written before the control-character or absolute-path guard (or
     // crafted by hand) must not put relative paths or escape sequences in
@@ -626,6 +631,10 @@ mod tests {
         let loaded = load_cache(&path).expect("load");
         let names: Vec<&str> = loaded.dirs.iter().map(|dir| dir.name.as_str()).collect();
         assert_eq!(names, ["abs"], "relative paths must be dropped");
+        assert!(
+            loaded.is_stale(24, Utc::now()),
+            "a clamped future timestamp must refresh on the next scan"
+        );
         assert!(
             loaded.scanned_at <= Utc::now(),
             "future scanned_at must be clamped"

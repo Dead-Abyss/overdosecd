@@ -69,12 +69,35 @@ impl Sandbox {
     fn std_cmd(&self) -> std::process::Command {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_overdosecd"));
         command
+            // A real user's environment must not change test behavior.
+            .env_remove("OVERDOSECD_CONFIG")
+            .env_remove("OVERDOSECD_COLOR")
+            .env_remove("OVERDOSECD_THEME")
             .env("OVERDOSECD_DATA_DIR", &self.data)
             .env("HOME", &self.root)
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("NO_COLOR", "1");
         // Once a test writes a config file, every command reads it through
         // `OVERDOSECD_CONFIG` so the platform path is never consulted.
+        if self.config_path.exists() {
+            command.env("OVERDOSECD_CONFIG", &self.config_path);
+        }
+        command
+    }
+
+    /// A `bash`/`zsh` shell with the sandbox environment applied and the
+    /// host's overdosecd overrides scrubbed.
+    fn shell_cmd(&self, shell: &str, path_env: &str) -> std::process::Command {
+        let mut command = std::process::Command::new(shell);
+        command
+            .env("PATH", path_env)
+            .env("HOME", &self.root)
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
+            .env("OVERDOSECD_DATA_DIR", &self.data)
+            .env("NO_COLOR", "1")
+            .env_remove("OVERDOSECD_CONFIG")
+            .env_remove("OVERDOSECD_COLOR")
+            .env_remove("OVERDOSECD_THEME");
         if self.config_path.exists() {
             command.env("OVERDOSECD_CONFIG", &self.config_path);
         }
@@ -116,6 +139,18 @@ impl Sandbox {
 /// resolved.
 fn canonical_path(path: &Path) -> PathBuf {
     fs::canonicalize(path).expect("canonicalize")
+}
+
+/// Whether `shell` can be spawned here. The CI test runner has bash but no
+/// zsh; zsh-specific tests run on machines that have it and skip otherwise.
+fn has_shell(shell: &str) -> bool {
+    std::process::Command::new(shell)
+        .arg("-c")
+        .arg("true")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 /// The `~`-shortened form the CLI prints for a path under the sandbox home:
@@ -2031,6 +2066,35 @@ fn permissions_are_ignored(path: &Path) -> bool {
     }
 }
 
+/// Sets a permission mode and restores the original on drop (so a panic
+/// cannot leave an unremovable tempdir behind).
+#[cfg(unix)]
+struct ModeGuard {
+    path: PathBuf,
+    original: u32,
+}
+
+#[cfg(unix)]
+impl ModeGuard {
+    fn set(path: &Path, mode: u32) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let original = fs::metadata(path).expect("metadata").permissions().mode() & 0o777;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+        Self {
+            path: path.to_path_buf(),
+            original,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ModeGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.original));
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn read_only_data_dir_fails_loudly() {
@@ -2038,7 +2102,10 @@ fn read_only_data_dir_fails_loudly() {
     let project = sandbox.project("overdosecd");
     sandbox.add(&project);
 
-    set_mode(&sandbox.data, 0o500);
+    let _guard = ModeGuard::set(&sandbox.data, 0o500);
+    if permissions_are_ignored(&sandbox.data) {
+        return;
+    }
 
     // SQLite's WAL needs write access next to the database, so a read-only
     // data directory now fails reads too instead of degrading to a warning.
@@ -2052,9 +2119,6 @@ fn read_only_data_dir_fails_loudly() {
         .assert()
         .failure()
         .code(3);
-
-    // Restore write access so the tempdir can be cleaned up.
-    set_mode(&sandbox.data, 0o700);
 }
 
 #[cfg(unix)]
@@ -3965,7 +4029,9 @@ fn profile_round_trips_and_enter_applies_it() {
         .stdout(
             predicate::str::contains("export EDITOR='vim'")
                 .and(predicate::str::contains("export GREETING='it'\\''s fine'"))
-                .and(predicate::str::contains("{\necho entered\n} || printf")),
+                .and(predicate::str::contains(
+                    "eval -- 'echo entered' || printf 'overdosecd: enter command failed",
+                )),
         )
         .stderr(predicate::str::contains("running: echo entered"));
 
@@ -3977,8 +4043,9 @@ fn profile_round_trips_and_enter_applies_it() {
         .assert()
         .success()
         .stdout(
-            predicate::str::contains("set -gx EDITOR 'vim'")
-                .and(predicate::str::contains("echo entered\nor echo")),
+            predicate::str::contains("set -gx EDITOR 'vim'").and(predicate::str::contains(
+                "printf '%s\\n' 'echo entered' | source\nor echo",
+            )),
         );
 
     // A jumped-to directory without a profile stays silent.
@@ -4187,16 +4254,13 @@ fn the_cd_wrapper_keeps_the_status_of_a_successful_cd() {
 
     // A relative data dir makes the hook exit non-zero; the cd that already
     // succeeded must still report success.
-    let output = std::process::Command::new("bash")
+    let output = sandbox
+        .shell_cmd("bash", &path)
+        .env("OVERDOSECD_CONFIG", &config)
         .arg("-c")
         .arg(
             r#"eval "$(overdosecd init bash)"; export OVERDOSECD_DATA_DIR=relative; cd /tmp; printf 'status=%s\n' "$?""#,
         )
-        .env("PATH", path)
-        .env("HOME", &sandbox.root)
-        .env("OVERDOSECD_DATA_DIR", &sandbox.data)
-        .env("OVERDOSECD_CONFIG", &config)
-        .env("NO_COLOR", "1")
         .output()
         .expect("run bash");
     assert!(output.status.success());
@@ -4219,13 +4283,10 @@ fn the_wrapper_jumps_to_a_dash_named_project() {
         std::env::var("PATH").unwrap_or_default()
     );
 
-    let output = std::process::Command::new("bash")
+    let output = sandbox
+        .shell_cmd("bash", &path)
         .arg("-c")
         .arg(r#"eval "$(overdosecd init bash)"; ocd -x; pwd"#)
-        .env("PATH", path)
-        .env("HOME", &sandbox.root)
-        .env("OVERDOSECD_DATA_DIR", &sandbox.data)
-        .env("NO_COLOR", "1")
         .output()
         .expect("run bash");
     assert!(output.status.success());
@@ -4425,36 +4486,55 @@ fn wrapper_enter_guards_comments_semicolons_and_background_in_bash_and_zsh() {
         binary.parent().expect("binary parent").display(),
         std::env::var("PATH").unwrap_or_default()
     );
+    sandbox
+        .cmd()
+        .args(["profile", "env", "add", "alpha", "ENTERED=yes"])
+        .assert()
+        .success();
 
-    for cmd in ["false # trailing comment", "echo ok;", "true &"] {
+    for cmd in [
+        "false # trailing comment",
+        "echo ok;",
+        "true &",
+        "echo 'unterminated",
+    ] {
         let conn = rusqlite::Connection::open(sandbox.index_file()).expect("open db");
         conn.execute("UPDATE projects SET enter_cmd = ?1", [cmd])
             .expect("set enter_cmd");
         drop(conn);
 
         for shell in ["bash", "zsh"] {
-            let output = std::process::Command::new(shell)
+            if !has_shell(shell) {
+                continue;
+            }
+            let output = sandbox
+                .shell_cmd(shell, &path)
+                .env("OVERDOSECD_CONFIG", &config)
                 .arg("-c")
                 .arg(format!(
-                    "eval \"$(overdosecd init {shell})\"; ocd alpha; printf 'STATUS=%s\\n' \"$?\""
+                    "eval \"$(overdosecd init {shell})\"; ocd alpha; printf 'STATUS=%s ENTERED=%s\\n' \"$?\" \"$ENTERED\""
                 ))
-                .env("PATH", &path)
-                .env("HOME", &sandbox.root)
-                .env("OVERDOSECD_DATA_DIR", &sandbox.data)
-                .env("OVERDOSECD_CONFIG", &config)
-                .env("NO_COLOR", "1")
                 .output()
                 .expect("run shell");
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
-                output.status.success() && stdout.contains("STATUS=0"),
+                output.status.success() && stdout.contains("STATUS=0 ENTERED=yes"),
                 "{shell} cmd={cmd:?}: stdout={stdout:?} stderr={stderr:?}"
             );
-            if cmd.starts_with("false") {
+            if cmd == "echo ok;" {
+                // The command really ran in the current shell (proves
+                // `eval --` parses in both bash and zsh).
+                assert!(stdout.contains("ok"), "{shell}: stdout={stdout:?}");
+                assert!(
+                    !stderr.contains("enter command failed"),
+                    "{shell}: stderr={stderr:?}"
+                );
+            }
+            if cmd.starts_with("false") || cmd.starts_with("echo 'unterminated") {
                 assert!(
                     stderr.contains("enter command failed"),
-                    "{shell} must warn on commented failure: stderr={stderr:?}"
+                    "{shell} must warn on a failing command: stderr={stderr:?}"
                 );
             }
         }
@@ -4474,15 +4554,15 @@ fn wrapper_leading_no_track_and_ifs_safety_in_bash_and_zsh() {
     );
 
     for shell in ["bash", "zsh"] {
-        let output = std::process::Command::new(shell)
+        if !has_shell(shell) {
+            continue;
+        }
+        let output = sandbox
+            .shell_cmd(shell, &path)
             .arg("-c")
             .arg(format!(
                 "eval \"$(overdosecd init {shell})\"; IFS=:; ocd --no-track my app; pwd"
             ))
-            .env("PATH", &path)
-            .env("HOME", &sandbox.root)
-            .env("OVERDOSECD_DATA_DIR", &sandbox.data)
-            .env("NO_COLOR", "1")
             .output()
             .expect("run shell");
         assert!(
@@ -4614,6 +4694,21 @@ fn doctor_flags_invalid_env_key_visits_perms_and_0575_data_dir() {
             .and(predicate::str::contains("hook-visits.json is mode 0644"))
             .and(predicate::str::contains("hook-visits.lock is mode 0644")),
     );
+
+    // An owner-non-writable data directory mode is flagged (and restored by
+    // the guard even if the assertion panics). A fresh sandbox has no
+    // database yet, so doctor's read-only load needs no write access to the
+    // directory and can report the mode.
+    let empty = Sandbox::new();
+    fs::create_dir_all(&empty.data).expect("create empty data dir");
+    let _guard = ModeGuard::set(&empty.data, 0o575);
+    if !permissions_are_ignored(&empty.data) {
+        empty.cmd().arg("doctor").assert().code(1).stdout(
+            predicate::str::contains("data directory")
+                .and(predicate::str::contains("0575"))
+                .and(predicate::str::contains("not writable")),
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -4812,7 +4907,7 @@ fn bash_wrapper_supports_ocd_dash_and_no_track_and_cmd_dash() {
     sandbox.add(&alpha);
     sandbox.add(&beta);
 
-    let bin = assert_cmd::cargo::cargo_bin!("overdosecd");
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_overdosecd"));
     let bin_dir = bin.parent().expect("bin dir");
     let path_env = format!(
         "{}:{}",
@@ -4821,9 +4916,8 @@ fn bash_wrapper_supports_ocd_dash_and_no_track_and_cmd_dash() {
     );
 
     // No previous project yet: `ocd -` fails with exit 1 and stderr message.
-    let output = std::process::Command::new("bash")
-        .env("PATH", &path_env)
-        .env("OVERDOSECD_DATA_DIR", &sandbox.data)
+    let output = sandbox
+        .shell_cmd("bash", &path_env)
         .args(["-c", r#"eval "$(overdosecd init bash)"; ocd -"#])
         .output()
         .expect("bash");
@@ -4839,10 +4933,9 @@ fn bash_wrapper_supports_ocd_dash_and_no_track_and_cmd_dash() {
     sandbox.cmd().args(["goto", "beta"]).assert().success();
 
     // `ocd -` changes PWD; `ocd --no-track -` jumps back without recording.
-    let output = std::process::Command::new("bash")
+    let output = sandbox
+        .shell_cmd("bash", &path_env)
         .current_dir(&beta)
-        .env("PATH", &path_env)
-        .env("OVERDOSECD_DATA_DIR", &sandbox.data)
         .args([
             "-c",
             r#"eval "$(overdosecd init bash)"; ocd - && echo "1:$PWD" && ocd --no-track - && echo "2:$PWD" && ocd --cmd - && echo "3:$PWD""#,
@@ -4868,6 +4961,107 @@ fn bash_wrapper_supports_ocd_dash_and_no_track_and_cmd_dash() {
         stdout.contains(&format!("{}\n3:{}\n", alpha.display(), beta.display())),
         "{stdout}"
     );
+
+    // `--no-track` really recorded nothing: beta stays at the one jump from
+    // the setup above, and alpha has the `ocd -` jump.
+    let conn = rusqlite::Connection::open(sandbox.index_file()).expect("open db");
+    let count = |name: &str| -> i64 {
+        conn.query_row(
+            "SELECT use_count FROM projects WHERE name = ?1",
+            [name],
+            |row| row.get(0),
+        )
+        .expect("use_count")
+    };
+    // alpha: setup goto + `ocd -` + `ocd --cmd -` (plain goto records too).
+    assert_eq!(
+        count("alpha"),
+        3,
+        "`ocd -` and `ocd --cmd -` recorded alpha"
+    );
+    assert_eq!(count("beta"), 1, "`ocd --no-track -` recorded nothing");
+}
+
+#[test]
+fn zsh_wrapper_supports_dash_goto_and_completion() {
+    if !has_shell("zsh") {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let alpha = sandbox.project("alpha");
+    let beta = sandbox.project("beta");
+    sandbox.add(&alpha);
+    sandbox.add(&beta);
+    sandbox.cmd().args(["goto", "alpha"]).assert().success();
+    sandbox.age_last_used("alpha", chrono::Duration::seconds(10));
+    sandbox.cmd().args(["goto", "beta"]).assert().success();
+
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_overdosecd"));
+    let path_env = format!(
+        "{}:{}",
+        bin.parent().expect("bin dir").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let script = r#"
+autoload -Uz compinit
+compinit -u 2>/dev/null
+eval "$(overdosecd init zsh)"
+print "COMP=${_comps[ocd]:-missing}"
+ocd - && print "DASH:$PWD"
+ocd --no-track - && print "BACK:$PWD"
+ocd goto alpha && print "GOTO:$PWD"
+ocd goto --no-track beta && print "GOTO_NOTRACK:$PWD"
+ocd goto --help >/dev/null 2>&1
+print "HELP:$?"
+"#;
+    let output = sandbox
+        .shell_cmd("zsh", &path_env)
+        .current_dir(&beta)
+        .args(["-f", "-c", script])
+        .output()
+        .expect("zsh");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("COMP=_ocd\n"),
+        "completion registered: {stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("DASH:{}\n", sandbox.canonical(&alpha))),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("BACK:{}\n", sandbox.canonical(&beta))),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("GOTO:{}\n", sandbox.canonical(&alpha))),
+        "ocd goto <name> must cd in zsh: {stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("GOTO_NOTRACK:{}\n", sandbox.canonical(&beta))),
+        "ocd goto --no-track must forward the flag and cd: {stdout}"
+    );
+    assert!(
+        stdout.contains("HELP:0\n"),
+        "ocd goto --help must pass through: {stdout}"
+    );
+
+    // `ocd --no-track -` and `ocd goto --no-track beta` left beta at the
+    // single setup jump.
+    let conn = rusqlite::Connection::open(sandbox.index_file()).expect("open db");
+    let beta_uses: i64 = conn
+        .query_row(
+            "SELECT use_count FROM projects WHERE name = 'beta'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("use_count");
+    assert_eq!(beta_uses, 1, "zsh --no-track recorded nothing");
 }
 
 #[test]
@@ -4877,16 +5071,22 @@ fn complete_worktree_branches_and_bash_colon_completion() {
     let wt_fix = sandbox.projects.join("repo-fix");
     let wt_det = sandbox.projects.join("repo-det");
     let wt_gone = sandbox.projects.join("repo-gone");
+    let wt_bad = sandbox.projects.join("repo-bad");
     fs::create_dir_all(repo.join(".git/worktrees/fix")).unwrap();
     fs::create_dir_all(repo.join(".git/worktrees/det")).unwrap();
     fs::create_dir_all(repo.join(".git/worktrees/gone")).unwrap();
+    fs::create_dir_all(repo.join(".git/worktrees/bad")).unwrap();
     fs::create_dir_all(&wt_fix).unwrap();
     fs::create_dir_all(&wt_det).unwrap();
+    fs::create_dir_all(&wt_bad).unwrap();
     fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     for (admin_name, checkout, branch) in [
         ("fix", &wt_fix, "ref: refs/heads/fix-login\n"),
         ("det", &wt_det, "0123456789abcdef0123456789abcdef01234567\n"),
         ("gone", &wt_gone, "ref: refs/heads/fix-gone\n"),
+        // A legal git branch name with a shell metacharacter: completion
+        // must quote it or readline pastes a command.
+        ("bad", &wt_bad, "ref: refs/heads/fix;id\n"),
     ] {
         let admin = repo.join(".git/worktrees").join(admin_name);
         fs::write(
@@ -4904,6 +5104,8 @@ fn complete_worktree_branches_and_bash_colon_completion() {
         }
     }
     sandbox.add(&repo);
+    let spaced = sandbox.project("my app");
+    sandbox.add(&spaced);
 
     // Works even with a broken config file (falls back to default matcher).
     let broken_cfg = sandbox.write_config("not valid = [toml");
@@ -4913,17 +5115,17 @@ fn complete_worktree_branches_and_bash_colon_completion() {
         .args(["complete", "--", "REPO:"])
         .assert()
         .success()
-        .stdout("REPO:fix-login\nREPO:main\n");
+        .stdout("REPO:fix-login\nREPO:fix;id\nREPO:main\n");
 
     sandbox
         .cmd()
         .args(["complete", "--", "repo:fi"])
         .assert()
         .success()
-        .stdout("repo:fix-login\n");
+        .stdout("repo:fix-login\nrepo:fix;id\n");
 
     // Live bash `_ocd` completion under default COMP_WORDBREAKS colon splitting.
-    let bin = assert_cmd::cargo::cargo_bin!("overdosecd");
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_overdosecd"));
     let bin_dir = bin.parent().expect("bin dir");
     let path_env = format!(
         "{}:{}",
@@ -4959,10 +5161,17 @@ COMP_LINE="ocd repo :"
 COMP_POINT=${#COMP_LINE}
 _ocd
 printf "C4:<%s>\n" "${COMPREPLY[*]}"
+
+# A project name with a space must be quoted too.
+COMP_WORDS=(ocd my)
+COMP_CWORD=1
+COMP_LINE="ocd my"
+COMP_POINT=${#COMP_LINE}
+_ocd
+printf "C5:<%s>\n" "${COMPREPLY[*]}"
 "#;
-    let output = std::process::Command::new("bash")
-        .env("PATH", &path_env)
-        .env("OVERDOSECD_DATA_DIR", &sandbox.data)
+    let output = sandbox
+        .shell_cmd("bash", &path_env)
         .args(["-c", script])
         .output()
         .expect("bash");
@@ -4972,10 +5181,20 @@ printf "C4:<%s>\n" "${COMPREPLY[*]}"
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("C1:<fix-login main>\n"), "{stdout}");
-    assert!(stdout.contains("C2:<fix-login>\n"), "{stdout}");
-    assert!(stdout.contains("C3:<fix-login>\n"), "{stdout}");
+    assert!(
+        stdout.contains(concat!(r"C1:<fix-login fix\;id main>", "\n")),
+        "hostile branch and space must be quoted: {stdout}"
+    );
+    assert!(
+        stdout.contains(concat!(r"C2:<fix-login fix\;id>", "\n")),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(concat!(r"C3:<fix-login fix\;id>", "\n")),
+        "{stdout}"
+    );
     assert!(stdout.contains("C4:<>\n"), "{stdout}");
+    assert!(stdout.contains(concat!(r"C5:<my\ app>", "\n")), "{stdout}");
 }
 
 #[test]
@@ -5136,4 +5355,169 @@ fn bare_info_defaults_to_cwd_project_and_errors_outside() {
         .stderr(predicate::str::contains(
             "current directory is not inside any indexed project",
         ));
+}
+
+#[test]
+fn list_json_includes_notes_and_profiles() {
+    let sandbox = Sandbox::new();
+    let alpha = sandbox.project("alpha");
+    sandbox.add(&alpha);
+    sandbox
+        .cmd()
+        .args(["note", "add", "alpha", "remember this"])
+        .assert()
+        .success();
+    sandbox
+        .cmd()
+        .args(["profile", "env", "add", "alpha", "EDITOR=vim"])
+        .assert()
+        .success();
+    sandbox
+        .cmd()
+        .args(["profile", "run", "set", "alpha", "echo hi"])
+        .assert()
+        .success();
+
+    let out = sandbox
+        .cmd()
+        .args(["list", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let parsed: serde_json::Value = serde_json::from_slice(&out).expect("json");
+    assert_eq!(parsed["projects"][0]["notes"][0], "remember this");
+    assert_eq!(parsed["projects"][0]["env"]["EDITOR"], "vim");
+    assert_eq!(parsed["projects"][0]["enter_cmd"], "echo hi");
+}
+
+#[test]
+fn profile_env_remove_accepts_an_invalid_key() {
+    let sandbox = Sandbox::new();
+    let alpha = sandbox.project("alpha");
+    sandbox.add(&alpha);
+    let conn = rusqlite::Connection::open(sandbox.index_file()).expect("open db");
+    let planted = serde_json::json!({"BAD NAME": "value"}).to_string();
+    conn.execute("UPDATE projects SET env = ?1", [planted])
+        .unwrap();
+    drop(conn);
+
+    sandbox
+        .cmd()
+        .args(["profile", "env", "remove", "alpha", "BAD NAME"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("removed BAD NAME from"));
+
+    let conn = rusqlite::Connection::open(sandbox.index_file()).expect("open db");
+    let env: Option<String> = conn
+        .query_row("SELECT env FROM projects WHERE name = 'alpha'", [], |row| {
+            row.get(0)
+        })
+        .expect("env column");
+    assert_eq!(env, None, "removing the last variable stores NULL");
+}
+
+#[test]
+fn import_min_score_accepts_a_negative_value() {
+    let sandbox = Sandbox::new();
+    let alpha = sandbox.project("alpha");
+    let source = sandbox.root.join("autojump");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(
+        source.join("autojump.txt"),
+        format!("5.0\t{}\n", alpha.display()),
+    )
+    .unwrap();
+
+    sandbox
+        .cmd()
+        .env("AUTOJUMP_DATA_DIR", &source)
+        .args(["import", "autojump", "--min-score", "-1", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("alpha"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dangling_platform_config_symlink_is_reported() {
+    let sandbox = Sandbox::new();
+    let config_dir = sandbox.root.join("config").join("overdosecd");
+    fs::create_dir_all(&config_dir).unwrap();
+    std::os::unix::fs::symlink(
+        sandbox.root.join("missing.toml"),
+        config_dir.join("config.toml"),
+    )
+    .unwrap();
+
+    sandbox
+        .cmd()
+        .arg("doctor")
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains(
+            "symbolic link target does not exist",
+        ));
+    sandbox
+        .cmd()
+        .arg("list")
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains(
+            "symbolic link target does not exist",
+        ));
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_flags_sidecar_and_migration_lock_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = Sandbox::new();
+    fs::create_dir_all(&sandbox.data).unwrap();
+    let files = [
+        "projects.db-wal",
+        "projects.db-shm",
+        "projects.db-journal",
+        "projects.json.migrate.lock",
+    ];
+    for name in files {
+        let path = sandbox.data.join(name);
+        fs::write(&path, "").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    let output = sandbox
+        .cmd()
+        .arg("doctor")
+        .assert()
+        .code(1)
+        .get_output()
+        .stdout
+        .clone();
+    let text = String::from_utf8_lossy(&output);
+    for name in files {
+        assert!(
+            text.contains(&format!("{name} is mode 0644")),
+            "{name} permission not reported:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn doctor_treats_a_file_replacing_a_project_dir_as_stale() {
+    let sandbox = Sandbox::new();
+    let alpha = sandbox.project("alpha");
+    sandbox.add(&alpha);
+    fs::remove_dir_all(&alpha).unwrap();
+    fs::write(&alpha, "not a directory").unwrap();
+
+    sandbox
+        .cmd()
+        .arg("doctor")
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("stale: `alpha`"));
 }

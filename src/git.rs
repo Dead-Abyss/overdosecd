@@ -33,6 +33,11 @@ const MAX_WORKTREES: usize = 64;
 const MAX_REMOTE_NAME: usize = 4 * 1024;
 const MAX_REMOTE_URL: usize = 8 * 1024;
 
+/// The most `url.<base>.insteadOf` rules one config may contribute. The file
+/// stays under the byte cap, but a hostile config with 100k rules would make
+/// every rewrite scan them; the cap bounds both memory and CPU.
+const MAX_INSTEAD_OF: usize = 4096;
+
 /// A branch name read from a repository's `HEAD` is displayed live; cap it
 /// like the remote fields instead of letting one line fill the pane.
 const MAX_BRANCH_NAME: usize = 4 * 1024;
@@ -213,9 +218,10 @@ fn is_bare_git_dir(path: &Path) -> bool {
     read_small(&path.join("config"), MAX_CONFIG_BYTES).is_some_and(|config| core_bare(&config))
 }
 
-/// `[core] bare = true` in a config.
+/// `[core] bare = …` in a config; the last value wins, as in git.
 fn core_bare(config: &str) -> bool {
     let mut in_core = false;
+    let mut bare = false;
     for line in config.lines() {
         let line = line.trim();
         if line.starts_with('#') || line.starts_with(';') {
@@ -234,12 +240,11 @@ fn core_bare(config: &str) -> bool {
         }
         if let Some((key, value)) = line.split_once('=')
             && key.trim().eq_ignore_ascii_case("bare")
-            && value.trim().eq_ignore_ascii_case("true")
         {
-            return true;
+            bare = value.trim().eq_ignore_ascii_case("true");
         }
     }
-    false
+    bare
 }
 
 /// The directory holding `config`.
@@ -285,7 +290,7 @@ fn read_remote_dir_with(git_dir: &Path, home: Option<&Path>) -> Option<Remote> {
     let contents = read_config(&config_path, git_dir, &mut includes)?;
     let parsed = parse_config(&contents);
     let mut remote = parsed.remote?;
-    remote.url = rewrite_instead_of(&remote.url, &parsed.instead_of);
+    remote.url = rewrite_instead_of(&remote.url, &parsed.instead_of, &parsed.bases);
     // The rewrite can inflate the URL past the parse-time cap, and the result
     // is attacker-controlled; it must still survive both guards.
     if remote.url.len() > MAX_REMOTE_URL || crate::sanitize::contains_dangerous(&remote.url) {
@@ -340,13 +345,13 @@ fn read_config(path: &Path, git_dir: &Path, includes: &mut Includes<'_>) -> Opti
 
     let base = path.parent().unwrap_or_else(|| Path::new("."));
     let mut merged = String::with_capacity(text.len());
-    let mut section: Option<IncludeSection> = None;
+    let mut including = false;
     for line in text.lines() {
         if line.trim_start().starts_with('[') {
-            section = parse_include_section(line);
-        } else if let Some(section) = &section
-            && let Some(included) = include_target(line, section, git_dir, base, includes)
-        {
+            // Evaluate an `includeIf` condition once per section header, not
+            // once per `path=` line (a hostile config is full of those).
+            including = include_section_active(line.trim(), git_dir, base, includes);
+        } else if including && let Some(included) = include_target(line, git_dir, base, includes) {
             merged.push_str(&included);
             if !included.ends_with('\n') {
                 merged.push('\n');
@@ -358,28 +363,48 @@ fn read_config(path: &Path, git_dir: &Path, includes: &mut Includes<'_>) -> Opti
     Some(merged)
 }
 
-/// The include section a config line sits in.
-enum IncludeSection {
-    Plain,
-    Conditional(String),
-}
-
-/// Recognizes `[include]` and `[includeIf "condition"]` section headers.
-fn parse_include_section(line: &str) -> Option<IncludeSection> {
-    let (name, subsection) = parse_section_header(line.trim())?;
+/// Whether a section header opens an active include block: `[include]`
+/// (without a subsection) or `[includeIf "condition"]` whose condition holds.
+fn include_section_active(
+    line: &str,
+    git_dir: &Path,
+    base: &Path,
+    includes: &mut Includes<'_>,
+) -> bool {
+    let Some((name, subsection)) = parse_section_header(line) else {
+        return false;
+    };
     if name.eq_ignore_ascii_case("include") {
-        return Some(IncludeSection::Plain);
+        // `[include "sub"]` is a subsection, not the plain include section.
+        return subsection.is_none();
     }
     if name.eq_ignore_ascii_case("includeif") {
-        return Some(IncludeSection::Conditional(subsection?));
+        let Some(condition) = subsection else {
+            return false;
+        };
+        // Split the borrow: the cached canonical path is read, the wildmatch
+        // budget is decremented.
+        let Includes {
+            resolved_git_dir,
+            steps_left,
+            home,
+            ..
+        } = includes;
+        return condition_matches(
+            &condition,
+            git_dir,
+            resolved_git_dir,
+            base,
+            *home,
+            steps_left,
+        );
     }
-    None
+    false
 }
 
-/// The `path = …` line inside an include section, when it fires.
+/// The `path = …` line inside an active include block.
 fn include_target(
     line: &str,
-    section: &IncludeSection,
     git_dir: &Path,
     base: &Path,
     includes: &mut Includes<'_>,
@@ -387,29 +412,6 @@ fn include_target(
     let (key, value) = line.split_once('=')?;
     if !key.trim().eq_ignore_ascii_case("path") {
         return None;
-    }
-    if let IncludeSection::Conditional(condition) = section {
-        // Split the borrow: the cached canonical path is read, the wildmatch
-        // budget is decremented.
-        let matches = {
-            let Includes {
-                resolved_git_dir,
-                steps_left,
-                home,
-                ..
-            } = includes;
-            condition_matches(
-                condition,
-                git_dir,
-                resolved_git_dir,
-                base,
-                *home,
-                steps_left,
-            )
-        };
-        if !matches {
-            return None;
-        }
     }
     let target = include_path(value.trim(), base, includes.home)?;
     read_config(&target, git_dir, includes)
@@ -425,7 +427,9 @@ fn include_path(value: &str, base: &Path, home: Option<&Path>) -> Option<PathBuf
         return home.map(Path::to_path_buf);
     }
     if let Some(rest) = value.strip_prefix("~/") {
-        return Some(home?.join(rest));
+        // Strip every leading slash: `home.join("/etc")` would drop home and
+        // resolve to `/etc` for a `~//etc` value.
+        return Some(home?.join(rest.trim_start_matches('/')));
     }
     let path = Path::new(value);
     Some(if path.is_absolute() {
@@ -445,6 +449,10 @@ fn condition_matches(
     home: Option<&Path>,
     steps: &mut usize,
 ) -> bool {
+    // The shared wildmatch budget is spent: stop before any allocation.
+    if *steps == 0 {
+        return false;
+    }
     if let Some(pattern) = strip_prefix_ci(condition, "gitdir/i:") {
         return gitdir_matches(pattern, git_dir, resolved_git_dir, base, home, true, steps);
     }
@@ -475,6 +483,11 @@ fn gitdir_matches(
     icase: bool,
     steps: &mut usize,
 ) -> bool {
+    // An empty `gitdir:` pattern would become `**/**` and match every repo;
+    // an over-long one is not worth cloning/formatting.
+    if *steps == 0 || pattern.is_empty() || pattern.chars().count() > MAX_PATTERN_CHARS {
+        return false;
+    }
     let Some(pattern) = prepare_pattern(pattern, base, home) else {
         return false;
     };
@@ -486,9 +499,15 @@ fn prepare_pattern(pattern: &str, base: &Path, home: Option<&Path>) -> Option<St
     let trailing_slash = pattern.ends_with('/');
     let mut pattern = pattern.to_owned();
     if let Some(rest) = pattern.strip_prefix("~/") {
-        pattern = home?.join(rest).to_string_lossy().into_owned();
+        pattern = home?
+            .join(rest.trim_start_matches('/'))
+            .to_string_lossy()
+            .into_owned();
     } else if let Some(rest) = pattern.strip_prefix("./") {
-        pattern = base.join(rest).to_string_lossy().into_owned();
+        pattern = base
+            .join(rest.trim_start_matches('/'))
+            .to_string_lossy()
+            .into_owned();
     } else if !pattern.starts_with('/') {
         pattern = format!("**/{pattern}");
     }
@@ -658,8 +677,19 @@ pub fn slug_from_url(url: &str) -> Option<(String, String)> {
 /// What `read_remote` needs out of a merged config.
 struct ParsedConfig {
     remote: Option<Remote>,
-    /// `(prefix, base)` pairs from `url.<base>.insteadOf`.
-    instead_of: Vec<(String, String)>,
+    /// `(prefix, index into bases)` pairs from `url.<base>.insteadOf`.
+    instead_of: Vec<(String, usize)>,
+    /// Each validated `url.<base>` stored once, never cloned per rule.
+    bases: Vec<String>,
+}
+
+/// The section a config line sits in, resolved once per header so no line
+/// re-clones or re-validates the subsection.
+enum ConfigSection {
+    Other,
+    Remote(String),
+    /// `[url "<base>"]`; `None` when the base failed validation.
+    Url(Option<usize>),
 }
 
 /// INI-lite parser: the preferred remote (`origin`, else the first) and the
@@ -668,10 +698,11 @@ struct ParsedConfig {
 /// Line continuations and inline comments are not part of the subset this
 /// build reads; a value is the text after `=`, trimmed.
 fn parse_config(config: &str) -> ParsedConfig {
-    let mut section: Option<(String, Option<String>)> = None;
+    let mut section = ConfigSection::Other;
     let mut origin: Option<Remote> = None;
     let mut first: Option<Remote> = None;
-    let mut instead_of = Vec::new();
+    let mut instead_of: Vec<(String, usize)> = Vec::new();
+    let mut bases: Vec<String> = Vec::new();
 
     for line in config.lines() {
         let line = line.trim();
@@ -680,60 +711,85 @@ fn parse_config(config: &str) -> ParsedConfig {
         }
 
         if line.starts_with('[') {
-            section = parse_section_header(line);
+            section = match parse_section_header(line) {
+                Some((name, subsection)) if name.eq_ignore_ascii_case("remote") => {
+                    // `.git/config` comes with the repository and is
+                    // attacker-controlled: a remote name that is huge or
+                    // carries terminal escapes or bidi controls is treated as
+                    // no remote at all.
+                    subsection.map_or(ConfigSection::Other, |remote_name| {
+                        if remote_name.len() > MAX_REMOTE_NAME
+                            || crate::sanitize::contains_dangerous(&remote_name)
+                        {
+                            ConfigSection::Other
+                        } else {
+                            ConfigSection::Remote(remote_name)
+                        }
+                    })
+                }
+                Some((name, Some(base))) if name.eq_ignore_ascii_case("url") => {
+                    // Validate the base once per section: re-checking it on
+                    // every `insteadOf` line lets one huge header clone
+                    // repeatedly (OOM); each base is stored once, and the
+                    // base list is capped like the rules so bare `[url]`
+                    // headers cannot retain memory without adding a rule.
+                    if base.len() > MAX_REMOTE_URL
+                        || crate::sanitize::contains_dangerous(&base)
+                        || bases.len() >= MAX_INSTEAD_OF
+                    {
+                        ConfigSection::Url(None)
+                    } else {
+                        bases.push(base);
+                        ConfigSection::Url(Some(bases.len() - 1))
+                    }
+                }
+                _ => ConfigSection::Other,
+            };
             continue;
         }
 
-        let Some((name, subsection)) = &section else {
-            continue;
-        };
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
         let key = key.trim();
         let value = value.trim();
 
-        if name.eq_ignore_ascii_case("remote") && key.eq_ignore_ascii_case("url") {
-            let Some(remote_name) = subsection else {
-                continue;
-            };
-            let remote = Remote {
-                name: remote_name.clone(),
-                url: value.to_owned(),
-            };
-            // `.git/config` comes with the repository and is attacker-controlled:
-            // a remote whose name or URL is huge or carries terminal escapes or
-            // bidi controls is treated as no remote at all.
-            if remote.name.len() > MAX_REMOTE_NAME
-                || remote.url.len() > MAX_REMOTE_URL
-                || crate::sanitize::contains_dangerous(&remote.name)
-                || crate::sanitize::contains_dangerous(&remote.url)
-            {
-                continue;
+        match &section {
+            ConfigSection::Remote(remote_name) if key.eq_ignore_ascii_case("url") => {
+                let remote = Remote {
+                    name: remote_name.clone(),
+                    url: value.to_owned(),
+                };
+                if remote.url.len() > MAX_REMOTE_URL
+                    || crate::sanitize::contains_dangerous(&remote.url)
+                {
+                    continue;
+                }
+                if remote_name == "origin" {
+                    origin = Some(remote.clone());
+                }
+                if first.is_none() {
+                    first = Some(remote);
+                }
             }
-            if remote_name == "origin" {
-                origin = Some(remote.clone());
+            ConfigSection::Url(Some(base_index)) if key.eq_ignore_ascii_case("insteadof") => {
+                if instead_of.len() >= MAX_INSTEAD_OF
+                    || value.is_empty()
+                    || value.len() > MAX_REMOTE_URL
+                    || crate::sanitize::contains_dangerous(value)
+                {
+                    continue;
+                }
+                instead_of.push((value.to_owned(), *base_index));
             }
-            if first.is_none() {
-                first = Some(remote);
-            }
-        } else if name.eq_ignore_ascii_case("url") && key.eq_ignore_ascii_case("insteadof") {
-            let Some(base) = subsection else {
-                continue;
-            };
-            if value.is_empty()
-                || crate::sanitize::contains_dangerous(base)
-                || crate::sanitize::contains_dangerous(value)
-            {
-                continue;
-            }
-            instead_of.push((value.to_owned(), base.clone()));
+            _ => {}
         }
     }
 
     ParsedConfig {
         remote: origin.or(first),
         instead_of,
+        bases,
     }
 }
 
@@ -745,15 +801,18 @@ fn parse_remote(config: &str) -> Option<Remote> {
 
 /// Rewrites `url` by the longest matching `insteadOf` prefix — git's rule for
 /// `url.<base>.insteadOf`. A tie keeps the first rule seen.
-fn rewrite_instead_of(url: &str, rules: &[(String, String)]) -> String {
-    let mut best: Option<&(String, String)> = None;
+fn rewrite_instead_of(url: &str, rules: &[(String, usize)], bases: &[String]) -> String {
+    let mut best: Option<&(String, usize)> = None;
     for rule in rules {
         if url.starts_with(&rule.0) && best.is_none_or(|current| rule.0.len() > current.0.len()) {
             best = Some(rule);
         }
     }
     match best {
-        Some((prefix, base)) => format!("{base}{}", &url[prefix.len()..]),
+        Some((prefix, base_index)) => {
+            let base = bases.get(*base_index).map_or("", String::as_str);
+            format!("{base}{}", &url[prefix.len()..])
+        }
         None => url.to_owned(),
     }
 }
@@ -1356,28 +1415,80 @@ mod tests {
 
     #[test]
     fn instead_of_rules_rewrite_with_the_longest_prefix() {
+        let bases = vec![
+            "git@github.com:".to_owned(),
+            "ssh://git@github.com:2222/".to_owned(),
+        ];
         let rules = vec![
-            (
-                "https://github.com/".to_owned(),
-                "git@github.com:".to_owned(),
-            ),
-            (
-                "https://github.com/Dead-Abyss/".to_owned(),
-                "ssh://git@github.com:2222/".to_owned(),
-            ),
+            ("https://github.com/".to_owned(), 0),
+            ("https://github.com/Dead-Abyss/".to_owned(), 1),
         ];
         assert_eq!(
-            rewrite_instead_of("https://github.com/Dead-Abyss/overdosecd.git", &rules),
+            rewrite_instead_of(
+                "https://github.com/Dead-Abyss/overdosecd.git",
+                &rules,
+                &bases
+            ),
             "ssh://git@github.com:2222/overdosecd.git"
         );
         assert_eq!(
-            rewrite_instead_of("https://github.com/other/repo.git", &rules),
+            rewrite_instead_of("https://github.com/other/repo.git", &rules, &bases),
             "git@github.com:other/repo.git"
         );
         assert_eq!(
-            rewrite_instead_of("https://elsewhere.example/x.git", &rules),
+            rewrite_instead_of("https://elsewhere.example/x.git", &rules, &bases),
             "https://elsewhere.example/x.git"
         );
+    }
+
+    #[test]
+    fn instead_of_rules_are_capped_and_the_base_is_stored_once() {
+        let mut config = String::from("[url \"https://x.example/\"]\n");
+        for index in 0..(MAX_INSTEAD_OF + 25) {
+            config.push_str(&format!("\tinsteadOf = https://p{index}.example/\n"));
+        }
+        let parsed = parse_config(&config);
+        assert_eq!(parsed.instead_of.len(), MAX_INSTEAD_OF);
+        assert_eq!(parsed.bases, vec!["https://x.example/".to_owned()]);
+
+        // An over-long base disables the whole section, not just one line.
+        let huge = "x".repeat(MAX_REMOTE_URL + 1);
+        let parsed = parse_config(&format!(
+            "[url \"{huge}\"]\n\tinsteadOf = https://a.example/\n\tinsteadOf = https://b.example/\n"
+        ));
+        assert!(parsed.instead_of.is_empty());
+        assert!(parsed.bases.is_empty());
+    }
+
+    #[test]
+    fn empty_gitdir_include_never_matches_and_include_subsections_are_ignored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let checkout = dir.path().join("empty-gitdir");
+        let git = checkout.join(".git");
+        write(&git.join("HEAD"), "ref: refs/heads/main\n");
+        write(
+            &git.join("leak.inc"),
+            "[remote \"origin\"]\n\turl = https://x.example/leak.git\n",
+        );
+        write(
+            &git.join("config"),
+            "[includeIf \"gitdir:\"]\n\tpath = leak.inc\n\
+             [include \"sub\"]\n\tpath = leak.inc\n",
+        );
+        assert_eq!(read_remote(&checkout), None);
+
+        // `~//` must not escape home into `/`.
+        let home = dir.path();
+        assert_eq!(
+            include_path("~//inc", Path::new("/"), Some(home)),
+            Some(home.join("inc"))
+        );
+    }
+
+    #[test]
+    fn core_bare_uses_the_last_value() {
+        assert!(!core_bare("[core]\n\tbare = true\n\tbare = false\n"));
+        assert!(core_bare("[core]\n\tbare = false\n\tbare = true\n"));
     }
 
     #[test]
@@ -1417,7 +1528,12 @@ mod tests {
                  [remote \"origin\"]\n\turl = https://x.example/repo.git\n"
             ),
         );
-        assert_eq!(read_remote(&checkout), None);
+        // The over-long base is rejected when its section is entered, so the
+        // rule is dropped and the remote keeps its original URL.
+        assert_eq!(
+            read_remote(&checkout).map(|remote| remote.url),
+            Some("https://x.example/repo.git".to_owned())
+        );
     }
 
     #[test]

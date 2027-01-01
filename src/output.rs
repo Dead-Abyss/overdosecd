@@ -298,9 +298,18 @@ ocd() {{
         ;;
       goto)
         # `ocd goto <name>` jumps, matching a plain query; `ocd --cmd goto`
-        # and raw `overdosecd goto` stay print-only for scripts.
+        # and raw `overdosecd goto` stay print-only for scripts. Flags after
+        # `goto` (`--help`, `--no-track`, `--confident`, `--`) pass through;
+        # only a plain word gets the `--` guard (a `-name` needs its own `--`).
         shift
-        target="$(command overdosecd goto -- "$@")" || return 1
+        case "${{1:-}}" in
+          --help|-h|--version|-V)
+            command overdosecd goto ${{track:+"$track"}} "$@"
+            return $?
+            ;;
+          -*) target="$(command overdosecd goto ${{track:+"$track"}} "$@")" || return 1 ;;
+          *) target="$(command overdosecd goto ${{track:+"$track"}} -- "$@")" || return 1 ;;
+        esac
         builtin cd -- "$target" || return 1{enter}
         return 0
         ;;
@@ -319,7 +328,14 @@ ocd() {{
         ;;
       goto)
         shift
-        target="$(command overdosecd goto "$track" -- "$@")" || return 1
+        case "${{1:-}}" in
+          --help|-h|--version|-V)
+            command overdosecd goto "$track" "$@"
+            return $?
+            ;;
+          -*) target="$(command overdosecd goto "$track" "$@")" || return 1 ;;
+          *) target="$(command overdosecd goto "$track" -- "$@")" || return 1 ;;
+        esac
         builtin cd -- "$target" || return 1{enter}
         return 0
         ;;
@@ -541,12 +557,27 @@ function ocd
                 or return 1{enter}
                 return 0
             case goto
-                # `ocd goto <name>` jumps, matching a plain query; `ocd --cmd
-                # goto` and raw `overdosecd goto` stay print-only for scripts.
-                set -l target (command overdosecd goto -- $argv[2..-1])
-                or return 1
-                builtin cd -- $target
-                or return 1{enter}
+                # `ocd goto <name>` jumps; flags after `goto` pass through,
+                # only a plain word gets the `--` guard.
+                set -l gargs $argv[2..-1]
+                if test (count $gargs) -ge 1
+                    switch "$gargs[1]"
+                        case --help -h --version -V
+                            command overdosecd goto $gargs
+                            return $status
+                    end
+                end
+                if test (count $gargs) -ge 1; and string match -q -- "-*" "$gargs[1]"
+                    set -l target (command overdosecd goto $gargs)
+                    or return 1
+                    builtin cd -- $target
+                    or return 1{enter}
+                else
+                    set -l target (command overdosecd goto -- $gargs)
+                    or return 1
+                    builtin cd -- $target
+                    or return 1{enter}
+                end
                 return 0
             case {commands}
                 command overdosecd $argv
@@ -561,10 +592,25 @@ function ocd
                 or return 1{enter}
                 return 0
             case goto
-                set -l target (command overdosecd goto $track -- $argv[2..-1])
-                or return 1
-                builtin cd -- $target
-                or return 1{enter}
+                set -l gargs $argv[2..-1]
+                if test (count $gargs) -ge 1
+                    switch "$gargs[1]"
+                        case --help -h --version -V
+                            command overdosecd goto $track $gargs
+                            return $status
+                    end
+                end
+                if test (count $gargs) -ge 1; and string match -q -- "-*" "$gargs[1]"
+                    set -l target (command overdosecd goto $track $gargs)
+                    or return 1
+                    builtin cd -- $target
+                    or return 1{enter}
+                else
+                    set -l target (command overdosecd goto $track -- $gargs)
+                    or return 1
+                    builtin cd -- $target
+                    or return 1{enter}
+                end
                 return 0
         end
     end
@@ -604,7 +650,7 @@ const FISH_COMPLETION: &str = r#"
 # and tags from `overdosecd complete`.
 complete -c ocd -f -n 'test (count (commandline -opc)) -eq 1; and not string match -q -- "-*" (commandline -ct)' -a '%COMMANDS% --cmd'
 complete -c ocd -f -n 'test (count (commandline -opc)) -eq 1; and not string match -q -- "-*" (commandline -ct)' -a '(command overdosecd complete -- (commandline -ct))'
-complete -c ocd -f -n 'set -l opc (commandline -opc); test (count $opc) -eq 1; and string match -q -- "-*" (commandline -ct)' -a '%COMMANDS% --cmd --no-track --ui'
+complete -c ocd -f -n 'set -l opc (commandline -opc); test (count $opc) -eq 1; and string match -q -- "-*" (commandline -ct)' -a '%COMMANDS% --cmd --no-track --ui --help -h --version -V'
 complete -c ocd -f -n 'set -l opc (commandline -opc); test (count $opc) -eq 2; and test "$opc[2]" = --cmd' -a '%COMMANDS%'
 complete -c ocd -f -n 'set -l opc (commandline -opc); test (count $opc) -eq 2; and test "$opc[2]" = --no-track; and string match -q -- "-*" (commandline -ct)' -a '--ui'
 complete -c ocd -f -n 'set -l opc (commandline -opc); test (count $opc) -eq 2; and test "$opc[2]" = --no-track; and not string match -q -- "-*" (commandline -ct)' -a 'ui'
@@ -1328,9 +1374,12 @@ mod tests {
             assert!(script.contains("builtin cd \"$@\" || return"));
             assert!(script.contains("command overdosecd hook || true\n  return 0"));
             assert!(
-                script.contains("goto)\n        # `ocd goto <name>` jumps")
-                    || script.contains("goto)\n        shift\n        target=\"$(command overdosecd goto -- \"$@\")\""),
-                "{shell:?} must cd for `ocd goto <name>`"
+                script.contains("goto)")
+                    && script.contains(r#"case "${1:-}" in"#)
+                    && script.contains(
+                        r#"target="$(command overdosecd goto ${track:+"$track"} -- "$@")""#
+                    ),
+                "{shell:?} must cd for `ocd goto <name>` and pass flags through"
             );
         }
 
@@ -1567,8 +1616,8 @@ mod tests {
         );
         assert_eq!(
             fish_enter.matches("command overdosecd enter fish").count(),
-            9,
-            "fish should attach enter to every jump branch"
+            11,
+            "fish should attach enter to every jump branch (goto has flag/plain branches)"
         );
 
         let bash = init_script(Shell::Bash, HookSettings::default());

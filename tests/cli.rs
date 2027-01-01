@@ -4474,8 +4474,18 @@ fn wrapper_enter_guards_comments_semicolons_and_background_in_bash_and_zsh() {
         binary.parent().expect("binary parent").display(),
         std::env::var("PATH").unwrap_or_default()
     );
+    sandbox
+        .cmd()
+        .args(["profile", "env", "add", "alpha", "ENTERED=yes"])
+        .assert()
+        .success();
 
-    for cmd in ["false # trailing comment", "echo ok;", "true &"] {
+    for cmd in [
+        "false # trailing comment",
+        "echo ok;",
+        "true &",
+        "echo 'unterminated",
+    ] {
         let conn = rusqlite::Connection::open(sandbox.index_file()).expect("open db");
         conn.execute("UPDATE projects SET enter_cmd = ?1", [cmd])
             .expect("set enter_cmd");
@@ -4487,20 +4497,29 @@ fn wrapper_enter_guards_comments_semicolons_and_background_in_bash_and_zsh() {
                 .env("OVERDOSECD_CONFIG", &config)
                 .arg("-c")
                 .arg(format!(
-                    "eval \"$(overdosecd init {shell})\"; ocd alpha; printf 'STATUS=%s\\n' \"$?\""
+                    "eval \"$(overdosecd init {shell})\"; ocd alpha; printf 'STATUS=%s ENTERED=%s\\n' \"$?\" \"$ENTERED\""
                 ))
                 .output()
                 .expect("run shell");
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
-                output.status.success() && stdout.contains("STATUS=0"),
+                output.status.success() && stdout.contains("STATUS=0 ENTERED=yes"),
                 "{shell} cmd={cmd:?}: stdout={stdout:?} stderr={stderr:?}"
             );
-            if cmd.starts_with("false") {
+            if cmd == "echo ok;" {
+                // The command really ran in the current shell (proves
+                // `eval --` parses in both bash and zsh).
+                assert!(stdout.contains("ok"), "{shell}: stdout={stdout:?}");
+                assert!(
+                    !stderr.contains("enter command failed"),
+                    "{shell}: stderr={stderr:?}"
+                );
+            }
+            if cmd.starts_with("false") || cmd.starts_with("echo 'unterminated") {
                 assert!(
                     stderr.contains("enter command failed"),
-                    "{shell} must warn on commented failure: stderr={stderr:?}"
+                    "{shell} must warn on a failing command: stderr={stderr:?}"
                 );
             }
         }
@@ -4970,6 +4989,9 @@ print "COMP=${_comps[ocd]:-missing}"
 ocd - && print "DASH:$PWD"
 ocd --no-track - && print "BACK:$PWD"
 ocd goto alpha && print "GOTO:$PWD"
+ocd goto --no-track beta && print "GOTO_NOTRACK:$PWD"
+ocd goto --help >/dev/null 2>&1
+print "HELP:$?"
 "#;
     let output = sandbox
         .shell_cmd("zsh", &path_env)
@@ -4999,8 +5021,17 @@ ocd goto alpha && print "GOTO:$PWD"
         stdout.contains(&format!("GOTO:{}\n", sandbox.canonical(&alpha))),
         "ocd goto <name> must cd in zsh: {stdout}"
     );
+    assert!(
+        stdout.contains(&format!("GOTO_NOTRACK:{}\n", sandbox.canonical(&beta))),
+        "ocd goto --no-track must forward the flag and cd: {stdout}"
+    );
+    assert!(
+        stdout.contains("HELP:0\n"),
+        "ocd goto --help must pass through: {stdout}"
+    );
 
-    // `ocd --no-track -` left beta at the single setup jump.
+    // `ocd --no-track -` and `ocd goto --no-track beta` left beta at the
+    // single setup jump.
     let conn = rusqlite::Connection::open(sandbox.index_file()).expect("open db");
     let beta_uses: i64 = conn
         .query_row(

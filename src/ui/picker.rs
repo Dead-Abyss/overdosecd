@@ -380,7 +380,7 @@ impl Picker {
             self.missing
                 .get(index)
                 .copied()
-                .unwrap_or_else(|| !is_live(&self.projects[index].path))
+                .unwrap_or_else(|| !project::is_live(&self.projects[index].path))
         })
     }
 
@@ -618,7 +618,7 @@ impl Picker {
                     KeyCode::PageDown | KeyCode::Char(' ') => self.move_help(5),
                     KeyCode::PageUp => self.move_help(-5),
                     KeyCode::Char('g') | KeyCode::Home => self.help_scroll = 0,
-                    KeyCode::Char('G') | KeyCode::End => self.help_scroll = HELP.len(),
+                    KeyCode::Char('G') | KeyCode::End => self.move_help(isize::MAX),
                     _ => {}
                 }
                 Outcome::Continue
@@ -1158,12 +1158,15 @@ impl Picker {
         self.set_mode(Mode::Help);
     }
 
-    /// Scrolls the Help view by `delta` lines, clamped to its length.
+    /// Scrolls the Help view by `delta` lines, clamped to the last valid
+    /// start row for the visible viewport (so scrolling back from the end
+    /// responds immediately).
     fn move_help(&mut self, delta: isize) {
+        let last_start = HELP.len().saturating_sub(self.viewport.max(1));
         self.help_scroll = self
             .help_scroll
             .saturating_add_signed(delta)
-            .min(HELP.len());
+            .min(last_start);
     }
 
     /// The status for an action that needs an indexed project.
@@ -1288,7 +1291,7 @@ impl Picker {
             self.missing = self
                 .projects
                 .iter()
-                .map(|project| !is_live(&project.path))
+                .map(|project| !project::is_live(&project.path))
                 .collect();
         }
         &self.missing
@@ -1298,12 +1301,6 @@ impl Picker {
     fn page(&self) -> isize {
         (self.viewport / 2).max(1) as isize
     }
-}
-
-/// Whether a stored path is a live directory: a relative row is never probed
-/// (it would resolve against `$PWD`) and counts as missing.
-fn is_live(path: &std::path::Path) -> bool {
-    path.is_absolute() && path.exists()
 }
 
 /// The human label for a sort order; also the picker status's wording.
@@ -2340,10 +2337,11 @@ mod home_tests {
         assert_eq!(picker.mode(), Mode::Help);
         assert_eq!(picker.help_scroll(), 0);
 
+        // Default viewport is 10 rows: last valid start is HELP.len() - 10.
         picker.handle_key(key(KeyCode::Char('G')));
-        assert_eq!(picker.help_scroll(), HELP.len());
+        assert_eq!(picker.help_scroll(), HELP.len() - 10);
         picker.handle_key(key(KeyCode::Char('k')));
-        assert_eq!(picker.help_scroll(), HELP.len() - 1);
+        assert_eq!(picker.help_scroll(), HELP.len() - 11);
         picker.handle_key(key(KeyCode::Char('g')));
         assert_eq!(picker.help_scroll(), 0);
         picker.handle_key(key(KeyCode::Char('?')));
@@ -2356,6 +2354,9 @@ mod home_tests {
         picker.handle_key(key(KeyCode::Esc));
         picker.handle_key(key(KeyCode::Char('?')));
         assert_eq!(picker.help_scroll(), 0, "reopening resets the scroll");
+        picker.set_viewport(6);
+        picker.handle_key(key(KeyCode::Char('G')));
+        assert_eq!(picker.help_scroll(), HELP.len() - 6);
     }
 
     #[test]

@@ -360,7 +360,7 @@ fn cmd_list(store: &SqliteStore, args: ListArgs) -> Result<()> {
     // A relative row is probed against `$PWD`, so it counts as missing.
     let missing: Vec<bool> = projects
         .iter()
-        .map(|project| !project.path.is_absolute() || !project.path.exists())
+        .map(|project| !project::is_live(&project.path))
         .collect();
 
     let (visible, visible_missing): (Vec<Project>, Vec<bool>) = projects
@@ -1307,7 +1307,7 @@ fn cmd_import(store: &SqliteStore, args: ImportArgs) -> Result<()> {
         sort_projects(&mut rows, None);
         let missing: Vec<bool> = rows
             .iter()
-            .map(|project| !project.path.is_absolute() || !project.path.exists())
+            .map(|project| !project::is_live(&project.path))
             .collect();
         let width = output::terminal_width();
         output::print(&output::format_projects_with_missing(
@@ -1434,7 +1434,7 @@ fn cmd_doctor(
         let snapshot = store.load_lean()?;
         let detected: Vec<_> = snapshot
             .iter()
-            .filter(|project| project.path.is_absolute() && project.path.exists())
+            .filter(|project| project::is_live(&project.path))
             .map(|project| {
                 (
                     project.id.clone(),
@@ -1497,7 +1497,7 @@ fn cmd_doctor(
     if args.fix
         && projects
             .iter()
-            .any(|project| project.path.is_absolute() && !project.path.is_dir())
+            .any(|project| project.path.is_absolute() && !project::is_live(&project.path))
     {
         if !io::stdin().is_terminal() {
             return Err(Error::FixRequiresTerminal);

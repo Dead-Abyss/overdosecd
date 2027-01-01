@@ -632,6 +632,10 @@ mod tests {
         let names: Vec<&str> = loaded.dirs.iter().map(|dir| dir.name.as_str()).collect();
         assert_eq!(names, ["abs"], "relative paths must be dropped");
         assert!(
+            loaded.is_stale(24, Utc::now()),
+            "a clamped future timestamp must refresh on the next scan"
+        );
+        assert!(
             loaded.scanned_at <= Utc::now(),
             "future scanned_at must be clamped"
         );

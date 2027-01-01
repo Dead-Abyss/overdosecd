@@ -103,7 +103,7 @@ pub fn inspect(data_dir: &Path, projects: &[Project]) -> Report {
                 name: project.name.clone(),
                 path: project.path.clone(),
             });
-        } else if !project.path.is_dir() {
+        } else if !project::is_live(&project.path) {
             // A directory replaced by a regular file is stale too: `exists()`
             // alone would report it healthy.
             issues.push(Issue::StalePath {
@@ -394,7 +394,7 @@ pub fn fix_session(
 
     for project in projects
         .iter()
-        .filter(|project| project.path.is_absolute() && !project.path.is_dir())
+        .filter(|project| project.path.is_absolute() && !project::is_live(&project.path))
     {
         writeln!(
             output,

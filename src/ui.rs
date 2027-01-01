@@ -424,7 +424,7 @@ fn missing_target(path: &Path, home: Option<&Path>) -> Option<String> {
     if !path.is_absolute() {
         return Some(format!("refusing relative path: {}", sanitize::path(path)));
     }
-    if path.exists() {
+    if project::is_live(path) {
         return None;
     }
     Some(format!(

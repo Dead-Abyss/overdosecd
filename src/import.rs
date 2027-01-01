@@ -825,6 +825,47 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_paths_merge_the_best_score_newest_time_and_clamp_future() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().join("alpha");
+        fs::create_dir_all(&dir).expect("create");
+        let now = Utc::now();
+        let older = now - chrono::Duration::days(30);
+        let future = now + chrono::Duration::days(365);
+        let path = dir.to_str().unwrap().to_owned();
+        let parsed = Parsed {
+            records: vec![
+                Record {
+                    path: path.clone(),
+                    score: 3.0,
+                    visited: Some(older),
+                },
+                Record {
+                    path,
+                    score: 9.0,
+                    visited: Some(future),
+                },
+            ],
+            excluded: 0,
+            malformed: 0,
+        };
+
+        let planned = plan(&parsed, &[], None, None, None, false);
+        assert_eq!(planned.to_add.len(), 1, "one merged entry");
+        assert_eq!(planned.to_add[0].use_count, 9, "higher score wins");
+        let when = planned.to_add[0].last_used_at.expect("timestamp");
+        assert!(
+            when <= Utc::now(),
+            "a future timestamp is clamped to now, got {when}"
+        );
+        assert!(when >= now - chrono::Duration::seconds(5), "{when}");
+        assert_eq!(
+            planned.excluded, 1,
+            "the duplicate record still counts excluded"
+        );
+    }
+
+    #[test]
     fn apply_sets_counters_and_respects_races() {
         let temp = tempfile::tempdir().expect("tempdir");
         let dir = temp.path().join("alpha");

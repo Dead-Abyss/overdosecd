@@ -237,7 +237,7 @@ pub fn auto(data_dir: &Path) -> Result<Option<Outcome>> {
 /// instead of being mistaken for an empty index.
 fn resolve_marker(data_dir: &Path, db: &Path) -> Result<Option<PathBuf>> {
     let marker = marker_path(data_dir);
-    let Some(backup) = interrupted_backup(data_dir) else {
+    let Some(backup) = interrupted_backup(data_dir)? else {
         let _ = fs::remove_file(&marker);
         return Ok(None);
     };
@@ -260,25 +260,34 @@ fn interrupted_error(backup: &Path, json: &Path) -> Error {
 }
 
 /// The newest `projects.json.migrated-*` sibling, if one exists.
-fn interrupted_backup(data_dir: &Path) -> Option<PathBuf> {
+///
+/// A directory read or metadata failure propagates (a missing directory means
+/// "no backup"); it must not be confused with "no backup exists", or
+/// `resolve_marker` would delete the only recovery pointer during a
+/// transient error.
+fn interrupted_backup(data_dir: &Path) -> Result<Option<PathBuf>> {
     let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
-    for entry in fs::read_dir(data_dir).ok()?.flatten() {
+    let entries = match fs::read_dir(data_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if !name.starts_with("projects.json.migrated-") {
             continue;
         }
         // Do not follow symlinks when scanning for recovery backups.
-        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+        if !entry.file_type()?.is_file() {
             continue;
         }
-        let Ok(modified) = entry.metadata().and_then(|metadata| metadata.modified()) else {
-            continue;
-        };
+        let modified = entry.metadata()?.modified()?;
         if newest.as_ref().is_none_or(|(when, _)| modified > *when) {
             newest = Some((modified, entry.path()));
         }
     }
-    newest.map(|(_, path)| path)
+    Ok(newest.map(|(_, path)| path))
 }
 
 #[cfg(test)]
@@ -650,6 +659,6 @@ mod tests {
         fs::write(&target, "[]").unwrap();
         let backup = paths::sibling_backup(&paths::store_file(dir4.path()), "migrated");
         std::os::unix::fs::symlink(&target, &backup).unwrap();
-        assert_eq!(interrupted_backup(dir4.path()), None);
+        assert_eq!(interrupted_backup(dir4.path()).expect("scan"), None);
     }
 }

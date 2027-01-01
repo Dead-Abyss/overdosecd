@@ -201,6 +201,13 @@ fn expand_tilde_path(path: &Path, home: Option<&Path>) -> PathBuf {
     }
 }
 
+/// Whether a stored path points at a live directory: absolute, and still a
+/// directory (a path replaced by a regular file is not live). Never probes a
+/// relative row against `$PWD`.
+pub fn is_live(path: &Path) -> bool {
+    path.is_absolute() && path.is_dir()
+}
+
 /// Canonicalizes a path: resolves symlinks, `.`, and `..`.
 pub fn normalize(path: &Path) -> Result<PathBuf> {
     std::fs::canonicalize(path)

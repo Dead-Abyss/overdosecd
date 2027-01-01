@@ -730,8 +730,13 @@ fn parse_config(config: &str) -> ParsedConfig {
                 Some((name, Some(base))) if name.eq_ignore_ascii_case("url") => {
                     // Validate the base once per section: re-checking it on
                     // every `insteadOf` line lets one huge header clone
-                    // repeatedly (OOM); each base is stored once.
-                    if base.len() > MAX_REMOTE_URL || crate::sanitize::contains_dangerous(&base) {
+                    // repeatedly (OOM); each base is stored once, and the
+                    // base list is capped like the rules so bare `[url]`
+                    // headers cannot retain memory without adding a rule.
+                    if base.len() > MAX_REMOTE_URL
+                        || crate::sanitize::contains_dangerous(&base)
+                        || bases.len() >= MAX_INSTEAD_OF
+                    {
                         ConfigSection::Url(None)
                     } else {
                         bases.push(base);

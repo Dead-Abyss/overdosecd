@@ -60,6 +60,23 @@ pub fn read_legacy(path: &Path) -> Result<Vec<Project>> {
             )));
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            // `refuse_symlink` ran first; a link swapped in between makes
+            // `O_NOFOLLOW` fail with ELOOP — still a symlink refusal.
+            return Err(Error::SymlinkedPath {
+                kind: "legacy JSON index",
+                path: path.to_path_buf(),
+            });
+        }
+        Err(err) if err.raw_os_error() == Some(libc::ENXIO) => {
+            // A Unix socket fails open() with ENXIO on Linux: same bucket as
+            // a FIFO (move it aside so it cannot block every startup).
+            let destination = quarantine(path);
+            return Err(Error::Storage(format!(
+                "{} is not a readable regular file within the {MAX_LEGACY_BYTES} byte legacy index cap; {destination}",
+                path.display()
+            )));
+        }
         Err(err) => {
             return Err(Error::Storage(format!(
                 "could not open {}: {err}",
@@ -106,6 +123,12 @@ pub fn read_legacy(path: &Path) -> Result<Vec<Project>> {
         }
     };
 
+    if file.version == 0 {
+        return Err(Error::Storage(format!(
+            "{} has unsupported file version 0 (this build supports {CURRENT_VERSION})",
+            path.display()
+        )));
+    }
     if file.version > CURRENT_VERSION {
         return Err(Error::Storage(format!(
             "{} was written by a newer version of overdosecd (file version {}, this build supports {})",
@@ -241,6 +264,29 @@ mod tests {
         let err = read_legacy(&path).unwrap_err();
         assert!(err.to_string().contains("newer version of overdosecd"));
         assert!(path.exists(), "a newer file is left alone, not quarantined");
+    }
+
+    #[test]
+    fn version_zero_is_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("projects.json");
+        fs::write(&path, r#"{"version": 0, "projects": []}"#).unwrap();
+
+        let err = read_legacy(&path).unwrap_err();
+        assert!(err.to_string().contains("unsupported file version 0"));
+        assert!(path.exists(), "a versioned file is left alone");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_at_the_legacy_path_is_quarantined() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("projects.json");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).expect("bind socket");
+
+        let err = read_legacy(&path).unwrap_err();
+        assert!(err.to_string().contains("moved to"), "error: {err}");
+        assert!(!path.exists(), "the socket is moved aside");
     }
 
     #[cfg(unix)]

@@ -164,14 +164,7 @@ pub fn home_dir() -> Option<PathBuf> {
 /// Expands a leading `~` or `~/` against an explicit home directory; the
 /// testable core of [`require_dir`].
 pub fn expand_tilde_with(input: &str, home: Option<&Path>) -> PathBuf {
-    match home {
-        Some(home) if input == "~" => home.to_path_buf(),
-        Some(home) => match input.strip_prefix("~/") {
-            Some(rest) => home.join(rest),
-            None => PathBuf::from(input),
-        },
-        None => PathBuf::from(input),
-    }
+    expand_tilde_path(Path::new(input), home)
 }
 
 /// Expands `~` against `home`, requires an existing directory, and
@@ -235,7 +228,7 @@ pub fn for_cwd(projects: &[Project], cwd: &Path) -> Option<usize> {
     projects
         .iter()
         .enumerate()
-        .filter(|(_, project)| cwd.starts_with(&project.path))
+        .filter(|(_, project)| project.path.is_absolute() && cwd.starts_with(&project.path))
         .max_by(|(_, a), (_, b)| {
             a.path
                 .as_os_str()
@@ -313,10 +306,12 @@ pub fn insert(
             // project's name would silently steal it. Name the colliding
             // project, not this one, and do not suggest `--force` (it is
             // already on).
+            // Unicode case fold, matching doctor's duplicate-name check.
+            let lowered = name.to_lowercase();
             if let Some(other) = projects
                 .iter()
                 .enumerate()
-                .find(|(index, other)| *index != position && other.name.eq_ignore_ascii_case(&name))
+                .find(|(index, other)| *index != position && other.name.to_lowercase() == lowered)
                 .map(|(_, other)| other)
             {
                 return Err(Error::InvalidValue(format!(
@@ -916,6 +911,8 @@ mod tests {
             Project::for_test("app", "/code/app"),
             Project::for_test("work", "/code/work"),
             Project::for_test("sub", "/code/work/sub"),
+            Project::for_test("empty", ""),
+            Project::for_test("rel", "code/app"),
         ];
 
         assert_eq!(for_cwd(&projects, Path::new("/code/app")), Some(0));
@@ -924,5 +921,6 @@ mod tests {
         assert_eq!(for_cwd(&projects, Path::new("/code/work/other")), Some(1));
         assert_eq!(for_cwd(&projects, Path::new("/code/app2")), None);
         assert_eq!(for_cwd(&projects, Path::new("/tmp")), None);
+        assert_eq!(for_cwd(&projects, Path::new("code/app")), None);
     }
 }

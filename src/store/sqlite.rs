@@ -3,6 +3,7 @@ use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -20,6 +21,10 @@ const BUSY_TIMEOUT: Duration = Duration::from_millis(500);
 /// Jumps kept per project in the `usage` log; the oldest rows are pruned with
 /// each new jump, so the log stays bounded.
 const USAGE_KEEP: usize = 500;
+
+/// Per-process monotonic counter so two threads migrating the same database
+/// in the same second never pick the same backup filename.
+static BACKUP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (
@@ -123,15 +128,31 @@ impl SqliteStore {
         &self.path
     }
 
-    /// Refuses a symbolic link on the database itself or any of its SQLite
-    /// sidecars (`-wal`, `-shm`, `-journal`), which SQLite opens directly
-    /// without `O_NOFOLLOW`.
-    fn refuse_db_symlinks(&self) -> Result<()> {
-        crate::paths::refuse_symlink(&self.path, "SQLite database")?;
+    /// Refuses a symbolic link or any other non-regular file on the database
+    /// itself or any of its SQLite sidecars (`-wal`, `-shm`, `-journal`),
+    /// which SQLite opens directly. A FIFO there would block every command.
+    fn refuse_db_files(&self) -> Result<()> {
+        crate::paths::refuse_non_regular(&self.path, "SQLite database")?;
         for (sidecar, kind) in crate::paths::sqlite_sidecars(&self.path) {
-            crate::paths::refuse_symlink(&sidecar, kind)?;
+            crate::paths::refuse_non_regular(&sidecar, kind)?;
         }
         Ok(())
+    }
+
+    /// The database path with its parent directory canonicalized, so only the
+    /// final component can be a link — which `SQLITE_OPEN_NOFOLLOW` refuses
+    /// even if it was swapped in after [`refuse_db_files`](Self::refuse_db_files).
+    fn resolved_path(&self) -> Result<PathBuf> {
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            crate::paths::ensure_dir(parent)?;
+            let canonical = parent.canonicalize()?;
+            if let Some(name) = self.path.file_name() {
+                return Ok(canonical.join(name));
+            }
+        }
+        Ok(self.path.clone())
     }
 
     /// Reads the project set without creating the schema or taking the write
@@ -139,13 +160,15 @@ impl SqliteStore {
     /// schema instead of migrating it.
     #[cfg(test)]
     pub fn load_readonly(&self) -> Result<Vec<Project>> {
-        self.refuse_db_symlinks()?;
+        self.refuse_db_files()?;
         if !self.path.exists() {
             return Ok(Vec::new());
         }
+        let path = self.resolved_path()?;
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
         let conn =
-            Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map_err(|err| self.map_rusqlite(err))?;
+            Connection::open_with_flags(&path, flags).map_err(|err| self.map_rusqlite(err))?;
         let version = self.read_schema_version(&conn)?;
         if version < CURRENT_VERSION {
             return Err(self.storage_err(format!(
@@ -194,6 +217,19 @@ impl SqliteStore {
     /// through [`Store::update`], which diffs; the migration and tests use
     /// this directly.
     pub(crate) fn save(&self, projects: &[Project]) -> Result<()> {
+        // `INSERT OR IGNORE INTO keep_ids` plus `ON CONFLICT(id) DO UPDATE`
+        // would silently collapse two rows with the same id into one while
+        // the migration still reported both. Refuse the whole save instead;
+        // the caller restores `projects.json` on the error.
+        let mut seen_ids: HashSet<&str> = HashSet::with_capacity(projects.len());
+        for project in projects {
+            if !seen_ids.insert(project.id.as_str()) {
+                return Err(self.storage_err(format!(
+                    "duplicate project id `{}` in the legacy index",
+                    crate::sanitize::text(&project.id)
+                )));
+            }
+        }
         let mut conn = self.open()?;
         let transaction = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -247,13 +283,15 @@ impl SqliteStore {
     }
 
     fn open_with_timeout(&self, timeout: Duration) -> Result<Connection> {
-        if let Some(parent) = self.path.parent() {
-            crate::paths::ensure_dir(parent)?;
-        }
-        self.refuse_db_symlinks()?;
-        create_private_file(&self.path)?;
+        let path = self.resolved_path()?;
+        self.refuse_db_files()?;
+        create_private_file(&path)?;
 
-        let mut conn = Connection::open(&self.path).map_err(|err| self.map_rusqlite(err))?;
+        // `SQLITE_OPEN_NOFOLLOW` closes the check-then-open symlink race on
+        // the final component; the parent was canonicalized above.
+        let flags = rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let mut conn =
+            Connection::open_with_flags(&path, flags).map_err(|err| self.map_rusqlite(err))?;
         conn.busy_timeout(timeout)
             .map_err(|err| self.map_rusqlite(err))?;
         // Foreign keys are per-connection; the cascade from `projects` to
@@ -319,17 +357,30 @@ impl SqliteStore {
         // `VACUUM INTO` writes a consistent copy, WAL content included.
         let backup = self.consistent_copy(conn, from)?;
         // The copy holds every indexed path; keep it as private as the
-        // database (SQLite creates it with the umask).
+        // database (SQLite creates it with the umask). Tighten through an
+        // `O_NOFOLLOW` handle (`fchmod`), so a symlink swapped in at the
+        // backup name cannot redirect the chmod into someone else's file.
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
             // The copy is forensic material; a readable-by-others backup is
             // not acceptable. A filesystem that refuses chmod must not leave
             // the copy behind while the migration aborts (it would be
             // recreated on every later open): remove it, then report.
-            if let Err(err) =
-                std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o600))
-            {
+            let tighten = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&backup)
+                .and_then(|file| {
+                    if !file.metadata()?.is_file() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "backup is not a regular file",
+                        ));
+                    }
+                    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                });
+            if let Err(err) = tighten {
                 let cleanup = match std::fs::remove_file(&backup) {
                     Ok(()) => "removed it".to_owned(),
                     Err(remove) => format!("and removing it also failed: {remove}"),
@@ -350,7 +401,18 @@ impl SqliteStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|err| self.map_rusqlite(err))?;
+        // A newer binary may have upgraded the database before this
+        // transaction got the lock: refuse unknown/newer versions instead of
+        // silently touching a schema this build does not know.
         let current = self.read_schema_version(&tx)?;
+        if current > CURRENT_VERSION {
+            return Err(self.storage_err(format!(
+                "written by a newer version of overdosecd (schema version {current}, this build supports {CURRENT_VERSION})"
+            )));
+        }
+        if current != CURRENT_VERSION && !matches!(current, 1 | 2) {
+            return Err(self.storage_err(format!("unsupported schema version {current}")));
+        }
         if current == 1 {
             // v0.1.0's schema, without the column.
             tx.execute_batch("ALTER TABLE projects ADD COLUMN kind TEXT;")
@@ -391,18 +453,16 @@ impl SqliteStore {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "projects.db".to_owned());
-        for suffix in 0..8 {
-            let numbered = if suffix == 0 {
-                String::new()
-            } else {
-                format!("-{suffix}")
-            };
+        for _ in 0..8 {
+            // The atomic counter keeps two threads (or a recycled pid) in the
+            // same second from choosing the same backup filename.
+            let counter = BACKUP_COUNTER.fetch_add(1, Ordering::Relaxed);
             let backup = self.path.with_file_name(format!(
-                "{name}.v{from}-{stamp}-{pid}{numbered}",
+                "{name}.v{from}-{stamp}-{pid}-{counter}",
                 pid = std::process::id()
             ));
             if fs::symlink_metadata(&backup).is_ok() {
-                // A leftover from a recycled pid, or a crashed earlier run.
+                // A leftover from a crashed earlier run or another writer.
                 continue;
             }
             let Some(target) = backup.to_str() else {
@@ -413,6 +473,11 @@ impl SqliteStore {
             match conn.execute("VACUUM INTO ?1", [target]) {
                 Ok(_) => return Ok(backup),
                 Err(err) => {
+                    // Another writer (outside this process) won the name: it
+                    // is not ours, so do not unlink it — pick the next name.
+                    if err.to_string().contains("already exists") {
+                        continue;
+                    }
                     // A failed VACUUM (disk full, unsupported) may have left a
                     // partial file; it is not a usable forensic copy.
                     let _ = std::fs::remove_file(&backup);
@@ -588,7 +653,11 @@ impl SqliteStore {
                 }
                 None => {
                     to_upsert.push(project);
-                    to_write_notes.push(project);
+                    // A brand-new row has no note rows to clear; skip the
+                    // DELETE/prepare when there is nothing to write.
+                    if !project.notes.is_empty() {
+                        to_write_notes.push(project);
+                    }
                 }
             }
         }
@@ -612,13 +681,21 @@ impl SqliteStore {
     }
 
     fn map_rusqlite(&self, err: rusqlite::Error) -> Error {
-        if let rusqlite::Error::SqliteFailure(code, _) = &err
-            && matches!(
+        if let rusqlite::Error::SqliteFailure(code, _) = &err {
+            if matches!(
                 code.code,
                 ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
-            )
-        {
-            return Error::LockTimeout(self.path.clone());
+            ) {
+                return Error::LockTimeout(self.path.clone());
+            }
+            // A symlink swapped in between the check and the open: report it
+            // as the same refusal instead of a generic SQLite error.
+            if code.extended_code == rusqlite::ffi::SQLITE_CANTOPEN_SYMLINK {
+                return Error::SymlinkedPath {
+                    kind: "SQLite database",
+                    path: self.path.clone(),
+                };
+            }
         }
         self.storage_err(format!("could not access the database: {err}"))
     }
@@ -630,7 +707,7 @@ impl SqliteStore {
 
 impl SqliteStore {
     pub fn load(&self) -> Result<Vec<Project>> {
-        self.refuse_db_symlinks()?;
+        self.refuse_db_files()?;
         // A missing database is an empty index; reads must not create files.
         if !self.path.exists() {
             return Ok(Vec::new());
@@ -639,13 +716,21 @@ impl SqliteStore {
         // first use, and SQLite's WAL needs write access beside the file even
         // for reads (a read-only data directory fails reads too). Deliberate,
         // not a bug — see `load_readonly` for the test-only probing path.
-        let conn = self.open()?;
-        self.load_projects(&conn)
+        let mut conn = self.open()?;
+        // Projects and notes come from two statements; a deferred read
+        // transaction keeps them on one snapshot so a concurrent writer
+        // cannot tear the pair.
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(|err| self.map_rusqlite(err))?;
+        let projects = self.load_projects(&transaction)?;
+        transaction.commit().map_err(|err| self.map_rusqlite(err))?;
+        Ok(projects)
     }
 
     /// Whether the index holds no projects, without decoding the whole table.
     pub fn is_empty(&self) -> Result<bool> {
-        self.refuse_db_symlinks()?;
+        self.refuse_db_files()?;
         if !self.path.exists() {
             return Ok(true);
         }
@@ -701,7 +786,7 @@ impl SqliteStore {
     }
 
     pub fn recent_uses(&self, id: &str, limit: usize) -> Result<Vec<DateTime<Utc>>> {
-        self.refuse_db_symlinks()?;
+        self.refuse_db_files()?;
         if !self.path.exists() {
             return Ok(Vec::new());
         }
@@ -727,7 +812,7 @@ impl SqliteStore {
     }
 
     pub fn schema_version(&self) -> Result<Option<u32>> {
-        self.refuse_db_symlinks()?;
+        self.refuse_db_files()?;
         if !self.path.exists() {
             return Ok(None);
         }
@@ -739,7 +824,7 @@ impl SqliteStore {
     /// query-only path (`goto`, `complete`, `list`) that never reads them and
     /// should not pay for their decodes.
     pub fn load_lean(&self) -> Result<Vec<Project>> {
-        self.refuse_db_symlinks()?;
+        self.refuse_db_files()?;
         if !self.path.exists() {
             return Ok(Vec::new());
         }
@@ -751,7 +836,7 @@ impl SqliteStore {
     /// Used by the `cd` hook so it does not load the entire index on every
     /// `cd`.
     pub fn id_for_path(&self, path: &str) -> Result<Option<String>> {
-        self.refuse_db_symlinks()?;
+        self.refuse_db_files()?;
         if !self.path.exists() {
             return Ok(None);
         }
@@ -767,7 +852,7 @@ impl SqliteStore {
     /// lookup, the cost `enter` pays on every wrapper jump. A missing
     /// database or an unknown path is `None`.
     pub fn profile_for_path(&self, path: &str) -> Result<Option<ProjectProfile>> {
-        self.refuse_db_symlinks()?;
+        self.refuse_db_files()?;
         if !self.path.exists() {
             return Ok(None);
         }
@@ -874,8 +959,16 @@ impl SqliteStore {
             .map_err(|err| Error::Storage(format!("could not serialize aliases: {err}")))?;
         let tags = serde_json::to_string(&project.tags)
             .map_err(|err| Error::Storage(format!("could not serialize tags: {err}")))?;
-        let env = serde_json::to_string(&project.env)
-            .map_err(|err| Error::Storage(format!("could not serialize the profile: {err}")))?;
+        // Empty profiles are stored as NULL instead of `{}` so every row load
+        // does not parse JSON just to get an empty map.
+        let env =
+            if project.env.is_empty() {
+                None
+            } else {
+                Some(serde_json::to_string(&project.env).map_err(|err| {
+                    Error::Storage(format!("could not serialize the profile: {err}"))
+                })?)
+            };
         let written = statement
             .execute(rusqlite::named_params! {
                 ":id": &project.id,
@@ -893,7 +986,7 @@ impl SqliteStore {
                 ":git_remote_name": project.git.as_ref().and_then(|git| git.remote_name.as_deref()),
                 ":git_remote_url": project.git.as_ref().and_then(|git| git.remote_url.as_deref()),
                 ":kind": project.kind.label(),
-                ":env": &env,
+                ":env": env.as_deref(),
                 ":enter_cmd": project.enter_cmd.as_deref(),
             })
             .map_err(|err| self.map_rusqlite(err))?;
@@ -997,8 +1090,9 @@ fn parse_time(raw: &str, column: usize) -> rusqlite::Result<DateTime<Utc>> {
 /// creates it with wider permissions. The WAL and shared-memory files copy
 /// the database's mode.
 ///
-/// Every caller refuses a symlink on this path first (`refuse_symlink`), so
-/// this only ever creates a regular file or steps aside for one.
+/// Every caller refuses a symlink or non-regular file on this path first
+/// (`refuse_non_regular`), so this only ever creates a regular file or steps
+/// aside for one.
 fn create_private_file(path: &Path) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut options = fs::OpenOptions::new();
@@ -1754,6 +1848,95 @@ mod tests {
         assert!(
             plans.iter().any(|plan| plan.contains("INDEX")),
             "expected an index search, got: {plans:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path, mode: u32) {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(path.as_os_str().as_bytes()).expect("nul-free path");
+        // SAFETY: `c_path` is a valid NUL-terminated path.
+        let result = unsafe { libc::mkfifo(c_path.as_ptr(), mode) };
+        assert_eq!(
+            result,
+            0,
+            "mkfifo {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifos_at_the_database_or_sidecars_are_refused_without_blocking() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo_store = store(&dir);
+        make_fifo(fifo_store.path(), 0o600);
+        let err = fifo_store.load().unwrap_err();
+        assert!(err.to_string().contains("non-regular"), "error: {err}");
+
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let db_store = store(&dir);
+            db_store.save(&[project("alpha")]).unwrap();
+            // Evict the real sidecars so a read-only FIFO can take their name.
+            for existing in ["-wal", "-shm", "-journal"] {
+                let mut name = db_store.path().as_os_str().to_os_string();
+                name.push(existing);
+                let _ = fs::remove_file(PathBuf::from(name));
+            }
+            let mut sidecar = db_store.path().as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let sidecar = PathBuf::from(sidecar);
+            make_fifo(&sidecar, 0o600);
+            fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o400)).unwrap();
+            let err = db_store.load().unwrap_err();
+            assert!(
+                err.to_string().contains("non-regular"),
+                "sidecar {suffix}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_ids_are_refused_by_save() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store(&dir);
+        let first = project("alpha");
+        let second = project("beta");
+        let mut duplicate = second.clone();
+        duplicate.id = first.id.clone();
+        let err = store.save(&[first, duplicate]).unwrap_err();
+        assert!(err.to_string().contains("duplicate project id"), "{err}");
+        assert!(
+            !store.path().exists(),
+            "the save is refused before any file is created"
+        );
+    }
+
+    #[test]
+    fn empty_profiles_are_stored_as_null() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store(&dir);
+        store.save(&[project("alpha")]).unwrap();
+        let conn = Connection::open(store.path()).unwrap();
+        let raw: Option<String> = conn
+            .query_row("SELECT env FROM projects WHERE id = 'alpha'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(raw, None, "an empty env map is NULL, not `{{}}`");
+        drop(conn);
+        assert!(
+            store
+                .profile_for_path("/tmp/alpha")
+                .unwrap()
+                .expect("profile row")
+                .env
+                .is_empty()
         );
     }
 

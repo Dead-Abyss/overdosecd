@@ -5,71 +5,50 @@
 //! or `~/.config`. A relative `XDG_*` value is ignored, as the XDG spec
 //! requires.
 //!
-//! Recorded trade-off: an unset `HOME` errors instead of resolving through
-//! `getpwuid`, so the caller gets `None` and reports a clear error rather
-//! than a silently resolved home.
+//! The `XDG_*` variables win over `$HOME`, so a minimal environment that sets
+//! them explicitly works without a home directory. Only the fallback needs
+//! `$HOME`.
+//!
+//! Recorded trade-off: an unset `HOME` (with no overriding `XDG_*` value)
+//! errors instead of resolving through `getpwuid`, so the caller gets `None`
+//! and reports a clear error rather than a silently resolved home.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-/// Environment values the layout is built from, resolved once.
-#[derive(Debug, Clone)]
-pub struct Layout {
-    home: PathBuf,
-    xdg_data: Option<PathBuf>,
-    xdg_config: Option<PathBuf>,
-}
-
 /// The application segment of every overdosecd path.
 const APP: &str = "overdosecd";
 
-impl Layout {
-    /// Reads the process environment; `None` when no home directory can be
-    /// determined.
-    pub(crate) fn discover() -> Option<Self> {
-        let home = home_dir()?;
-        Some(Self {
-            home,
-            xdg_data: absolute_env("XDG_DATA_HOME"),
-            xdg_config: absolute_env("XDG_CONFIG_HOME"),
-        })
-    }
+/// The per-application data directory (`projects.db` lives here).
+pub fn data_dir() -> Option<PathBuf> {
+    data_dir_with(os_env)
+}
 
-    /// Test constructor with explicit values.
-    #[cfg(test)]
-    fn for_test(home: PathBuf) -> Self {
-        Self {
-            home,
-            xdg_data: None,
-            xdg_config: None,
-        }
-    }
+fn data_dir_with(lookup: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    absolute_env_with(&lookup, "XDG_DATA_HOME")
+        .map(|base| base.join(APP))
+        .or_else(|| home_dir_with(&lookup).map(|home| home.join(".local/share").join(APP)))
+}
 
-    /// The per-application data directory (`projects.json` lives here).
-    pub fn data_dir(&self) -> PathBuf {
-        self.base_data().join(APP)
-    }
+/// The overdosecd config directory (`~/.config/overdosecd`).
+pub fn config_dir() -> Option<PathBuf> {
+    config_dir_with(os_env)
+}
 
-    /// The per-application config directory (`config.toml` lives here).
-    pub fn config_dir(&self) -> PathBuf {
-        self.xdg_config
-            .clone()
-            .unwrap_or_else(|| self.home.join(".config"))
-            .join(APP)
-    }
+fn config_dir_with(lookup: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    absolute_env_with(&lookup, "XDG_CONFIG_HOME")
+        .map(|base| base.join(APP))
+        .or_else(|| home_dir_with(&lookup).map(|home| home.join(".config").join(APP)))
+}
 
-    /// The base local data directory, without an application segment; this is
-    /// where zoxide keeps `db.zo`.
-    pub fn data_local_dir(&self) -> PathBuf {
-        self.base_data()
-    }
+/// The base local data directory used by third-party tools such as zoxide.
+pub fn data_local_dir() -> Option<PathBuf> {
+    data_local_dir_with(os_env)
+}
 
-    /// `$XDG_DATA_HOME` or `~/.local/share`.
-    fn base_data(&self) -> PathBuf {
-        self.xdg_data
-            .clone()
-            .unwrap_or_else(|| self.home.join(".local").join("share"))
-    }
+fn data_local_dir_with(lookup: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    absolute_env_with(&lookup, "XDG_DATA_HOME")
+        .or_else(|| home_dir_with(&lookup).map(|home| home.join(".local/share")))
 }
 
 /// The user's home directory: `$HOME`.
@@ -88,21 +67,6 @@ fn home_dir_with(lookup: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
         .filter(|value| value.is_absolute())
 }
 
-/// `~/.local/share/overdosecd`.
-pub fn data_dir() -> Option<PathBuf> {
-    Layout::discover().map(|layout| layout.data_dir())
-}
-
-/// The overdosecd config directory (`~/.config/overdosecd`).
-pub fn config_dir() -> Option<PathBuf> {
-    Layout::discover().map(|layout| layout.config_dir())
-}
-
-/// The local data directory used by third-party tools such as zoxide.
-pub fn data_local_dir() -> Option<PathBuf> {
-    Layout::discover().map(|layout| layout.data_local_dir())
-}
-
 /// A non-empty environment value.
 pub(crate) fn os_env(name: &str) -> Option<OsString> {
     std::env::var_os(name).filter(|value| !value.is_empty())
@@ -110,12 +74,7 @@ pub(crate) fn os_env(name: &str) -> Option<OsString> {
 
 /// A non-empty environment value that is an absolute path; relative XDG
 /// values are ignored per the specification.
-fn absolute_env(name: &str) -> Option<PathBuf> {
-    absolute_env_with(os_env, name)
-}
-
-/// Testable [`absolute_env`] with an injected lookup.
-fn absolute_env_with(lookup: impl Fn(&str) -> Option<OsString>, name: &str) -> Option<PathBuf> {
+fn absolute_env_with(lookup: &impl Fn(&str) -> Option<OsString>, name: &str) -> Option<PathBuf> {
     lookup(name)
         .map(PathBuf::from)
         .filter(|value| value.is_absolute())
@@ -124,6 +83,15 @@ fn absolute_env_with(lookup: impl Fn(&str) -> Option<OsString>, name: &str) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+        let map: HashMap<String, OsString> = pairs
+            .iter()
+            .map(|(key, value)| (key.to_string(), OsString::from(value)))
+            .collect();
+        move |name| map.get(name).cloned()
+    }
 
     #[test]
     fn home_dir_reads_the_home_variable() {
@@ -135,16 +103,16 @@ mod tests {
 
     #[test]
     fn relative_xdg_values_are_ignored() {
-        assert_eq!(absolute_env("OVERDOSECD_TEST_UNSET_VARIABLE"), None);
         assert_eq!(
-            absolute_env_with(|_| Some("relative/dir".into()), "X"),
+            absolute_env_with(&env(&[]), "OVERDOSECD_TEST_UNSET_VARIABLE"),
             None
         );
+        assert_eq!(absolute_env_with(&env(&[("X", "relative/dir")]), "X"), None);
         assert_eq!(
-            absolute_env_with(|_| Some("/abs/dir".into()), "X"),
+            absolute_env_with(&env(&[("X", "/abs/dir")]), "X"),
             Some(PathBuf::from("/abs/dir"))
         );
-        assert_eq!(absolute_env_with(|_| Some(String::new().into()), "X"), None);
+        assert_eq!(absolute_env_with(&env(&[("X", "")]), "X"), None);
     }
 
     #[test]
@@ -160,29 +128,65 @@ mod tests {
 
     #[test]
     fn layout_matches_the_documented_paths() {
-        let layout = Layout::for_test(PathBuf::from("/home/user"));
+        let home_only = env(&[("HOME", "/home/user")]);
         assert_eq!(
-            layout.data_dir(),
-            PathBuf::from("/home/user/.local/share/overdosecd")
+            data_dir_with(&home_only),
+            Some(PathBuf::from("/home/user/.local/share/overdosecd"))
         );
         assert_eq!(
-            layout.config_dir(),
-            PathBuf::from("/home/user/.config/overdosecd")
+            config_dir_with(&home_only),
+            Some(PathBuf::from("/home/user/.config/overdosecd"))
         );
         assert_eq!(
-            layout.data_local_dir(),
-            PathBuf::from("/home/user/.local/share")
+            data_local_dir_with(&home_only),
+            Some(PathBuf::from("/home/user/.local/share"))
         );
 
-        let with_xdg = Layout {
-            xdg_data: Some(PathBuf::from("/xdg/data")),
-            xdg_config: Some(PathBuf::from("/xdg/config")),
-            ..Layout::for_test(PathBuf::from("/home/user"))
-        };
-        assert_eq!(with_xdg.data_dir(), PathBuf::from("/xdg/data/overdosecd"));
+        let with_xdg = env(&[
+            ("HOME", "/home/user"),
+            ("XDG_DATA_HOME", "/xdg/data"),
+            ("XDG_CONFIG_HOME", "/xdg/config"),
+        ]);
         assert_eq!(
-            with_xdg.config_dir(),
-            PathBuf::from("/xdg/config/overdosecd")
+            data_dir_with(&with_xdg),
+            Some(PathBuf::from("/xdg/data/overdosecd"))
         );
+        assert_eq!(
+            config_dir_with(&with_xdg),
+            Some(PathBuf::from("/xdg/config/overdosecd"))
+        );
+        assert_eq!(
+            data_local_dir_with(&with_xdg),
+            Some(PathBuf::from("/xdg/data"))
+        );
+    }
+
+    #[test]
+    fn xdg_variables_work_without_home() {
+        let xdg_only = env(&[
+            ("XDG_DATA_HOME", "/xdg/data"),
+            ("XDG_CONFIG_HOME", "/xdg/config"),
+        ]);
+        assert_eq!(
+            data_dir_with(&xdg_only),
+            Some(PathBuf::from("/xdg/data/overdosecd"))
+        );
+        assert_eq!(
+            config_dir_with(&xdg_only),
+            Some(PathBuf::from("/xdg/config/overdosecd"))
+        );
+        assert_eq!(
+            data_local_dir_with(&xdg_only),
+            Some(PathBuf::from("/xdg/data"))
+        );
+        // A relative XDG value is ignored: the HOME fallback decides.
+        let bogus = env(&[("HOME", "/home/user"), ("XDG_DATA_HOME", "rel")]);
+        assert_eq!(
+            data_dir_with(&bogus),
+            Some(PathBuf::from("/home/user/.local/share/overdosecd"))
+        );
+        // Without HOME either, there is no data directory.
+        assert_eq!(data_dir_with(env(&[])), None);
+        assert_eq!(config_dir_with(env(&[])), None);
     }
 }

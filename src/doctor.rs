@@ -45,6 +45,10 @@ pub enum Issue {
     /// The `cd` hook visit store or its lock file mode is not `0600`.
     VisitsPermissions { path: PathBuf, mode: u32 },
 
+    /// A SQLite sidecar (`-wal`, `-shm`, `-journal`) or the migration lock
+    /// file mode is not `0600`; the WAL can hold uncheckpointed plaintext.
+    SidecarPermissions { path: PathBuf, mode: u32 },
+
     /// A stored project path is relative (violating the absolute-path invariant).
     RelativePath { name: String, path: PathBuf },
 
@@ -99,7 +103,9 @@ pub fn inspect(data_dir: &Path, projects: &[Project]) -> Report {
                 name: project.name.clone(),
                 path: project.path.clone(),
             });
-        } else if !project.path.exists() {
+        } else if !project.path.is_dir() {
+            // A directory replaced by a regular file is stale too: `exists()`
+            // alone would report it healthy.
             issues.push(Issue::StalePath {
                 id: project.id.clone(),
                 name: project.name.clone(),
@@ -249,6 +255,23 @@ pub fn inspect(data_dir: &Path, projects: &[Project]) -> Report {
             mode,
         });
     }
+    // The WAL/SHM/journal carry uncheckpointed data; the migration lock is
+    // created 0600 too. A wider mode is reported like the database's own.
+    let mut sidecars: Vec<PathBuf> = paths::sqlite_sidecars(&db_path)
+        .into_iter()
+        .map(|(sidecar, _)| sidecar)
+        .collect();
+    sidecars.push(crate::migrate::lock_path(data_dir));
+    for sidecar in sidecars {
+        if let Some(mode) = owner_rw_mode(&sidecar)
+            && mode != 0o600
+        {
+            issues.push(Issue::SidecarPermissions {
+                path: sidecar,
+                mode,
+            });
+        }
+    }
     if let Ok(metadata) = fs::metadata(data_dir) {
         use std::os::unix::fs::PermissionsExt;
         let mode = metadata.permissions().mode() & 0o777;
@@ -369,7 +392,10 @@ pub fn fix_session(
     let mut repairs = Vec::new();
     let mut claimed: HashSet<PathBuf> = HashSet::new();
 
-    for project in projects.iter().filter(|project| !project.path.exists()) {
+    for project in projects
+        .iter()
+        .filter(|project| project.path.is_absolute() && !project.path.is_dir())
+    {
         writeln!(
             output,
             "stale project `{}` -> {}",

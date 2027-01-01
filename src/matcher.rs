@@ -346,7 +346,7 @@ pub fn completion_candidates(projects: &[Project], prefix: &str) -> Vec<String> 
                 .chain(project.aliases.iter())
                 .chain(project.tags.iter())
                 .any(|value| is_candidate(value, &prefix));
-            interesting && project.path.exists()
+            interesting && project.path.is_absolute() && project.path.exists()
         })
         .flat_map(|project| {
             std::iter::once(&project.name)
@@ -975,8 +975,9 @@ mod tests {
         let mut notes = Project::for_test("notes", live);
         notes.aliases.push("od-notes".into());
         let stale = Project::for_test("od-old", "/tmp/overdosecd-does-not-exist-complete");
+        let relative = Project::for_test("od-rel", ".");
 
-        let projects = vec![overdosecd_project, notes, stale];
+        let projects = vec![overdosecd_project, notes, stale, relative];
         let all = completion_candidates(&projects, "");
         assert_eq!(
             all,
@@ -1000,6 +1001,10 @@ mod tests {
         assert!(
             !all.iter().any(|candidate| candidate == "od-old"),
             "missing directories are skipped"
+        );
+        assert!(
+            !all.iter().any(|candidate| candidate == "od-rel"),
+            "relative paths are skipped"
         );
     }
 

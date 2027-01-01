@@ -7,7 +7,7 @@
 //! fabricated — so `info` history and `list --since` never claim jumps that
 //! did not happen on this machine.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -319,8 +319,9 @@ pub fn plan(
         malformed: parsed.malformed,
         ..Plan::default()
     };
-    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut seen: HashMap<PathBuf, usize> = HashMap::new();
     let mut candidates: Vec<Candidate> = Vec::new();
+    let now = Utc::now();
     // Membership in the index, checked once per record instead of scanning
     // the whole project list per record.
     let indexed: HashSet<&Path> = projects
@@ -358,7 +359,14 @@ pub fn plan(
             plan.existing += 1;
             continue;
         }
-        if !seen.insert(canonical.clone()) {
+        // A symlink and its real directory (or a repeated entry) normalize to
+        // one path: keep the strongest score and newest timestamp, not just
+        // the first record seen.
+        let visited = record.visited.map(|when| when.min(now));
+        if let Some(&index) = seen.get(&canonical) {
+            let existing = &mut candidates[index];
+            existing.use_count = existing.use_count.max(use_count);
+            existing.last_used_at = existing.last_used_at.max(visited);
             plan.excluded += 1;
             continue;
         }
@@ -372,10 +380,12 @@ pub fn plan(
             plan.unnameable += 1;
             continue;
         }
+        let index = candidates.len();
+        seen.insert(canonical.clone(), index);
         candidates.push(Candidate {
             path: canonical,
             use_count,
-            last_used_at: record.visited,
+            last_used_at: visited,
         });
     }
 
@@ -461,7 +471,12 @@ pub fn preview(plan: &Plan) -> Result<Vec<Project>> {
         .map(|entry| {
             Ok(Project {
                 id: String::new(),
-                name: project::default_name(&entry.path)?,
+                // Same trimming and validation the real import applies, so
+                // `--dry-run` and the real run agree on names.
+                name: project::sanitize_value(
+                    "project name",
+                    &project::default_name(&entry.path)?,
+                )?,
                 path: entry.path.clone(),
                 aliases: Vec::new(),
                 tags: Vec::new(),

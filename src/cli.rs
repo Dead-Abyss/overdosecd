@@ -369,7 +369,12 @@ pub struct ImportArgs {
     pub dry_run: bool,
 
     /// Drop entries whose mapped use count is below this value (negative keeps all)
-    #[arg(long, value_name = "N", value_parser = parse_min_score)]
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = parse_min_score,
+        allow_negative_numbers = true
+    )]
     pub min_score: Option<f64>,
 
     /// Import at most this many entries (highest scores first)

@@ -58,6 +58,7 @@ The audit closed shell-completion injection, relative-path escapes, database and
   longer misbehave.
 - Relative override paths remain refused, symlinks on store files remain
   refused, and config reads stay capped and non-blocking.
+- Updated `serde_json` to 1.0.158 for the JSON map-key advisory (RUSTSEC-2026-0659).
 
 ### Fixed
 

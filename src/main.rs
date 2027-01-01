@@ -172,9 +172,10 @@ fn run(cli: Cli) -> Result<i32> {
         // deliberately falls back to defaults on a broken config.
         Command::Complete { prefix } => {
             let defaults = config::Matching::default();
-            let matching = config
-                .as_ref()
-                .map_or_else(|_| &defaults, |cfg| &cfg.matching);
+            let matching = match config.as_ref() {
+                Ok(cfg) => &cfg.matching,
+                Err(_) => &defaults,
+            };
             cmd_complete(&store, &prefix, &MatcherConfig::from(matching)).map(|()| 0)
         }
         // The hook runs on every `cd`; it is silent on success and always

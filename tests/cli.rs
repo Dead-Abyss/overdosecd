@@ -141,6 +141,18 @@ fn canonical_path(path: &Path) -> PathBuf {
     fs::canonicalize(path).expect("canonicalize")
 }
 
+/// Whether `shell` can be spawned here. The CI test runner has bash but no
+/// zsh; zsh-specific tests run on machines that have it and skip otherwise.
+fn has_shell(shell: &str) -> bool {
+    std::process::Command::new(shell)
+        .arg("-c")
+        .arg("true")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 /// The `~`-shortened form the CLI prints for a path under the sandbox home:
 /// `~/` plus the relative path with platform separators (the CLI's
 /// `shorten_home` always prefixes `~/`, then displays the rest natively).
@@ -4492,6 +4504,9 @@ fn wrapper_enter_guards_comments_semicolons_and_background_in_bash_and_zsh() {
         drop(conn);
 
         for shell in ["bash", "zsh"] {
+            if !has_shell(shell) {
+                continue;
+            }
             let output = sandbox
                 .shell_cmd(shell, &path)
                 .env("OVERDOSECD_CONFIG", &config)
@@ -4539,6 +4554,9 @@ fn wrapper_leading_no_track_and_ifs_safety_in_bash_and_zsh() {
     );
 
     for shell in ["bash", "zsh"] {
+        if !has_shell(shell) {
+            continue;
+        }
         let output = sandbox
             .shell_cmd(shell, &path)
             .arg("-c")
@@ -4966,6 +4984,9 @@ fn bash_wrapper_supports_ocd_dash_and_no_track_and_cmd_dash() {
 
 #[test]
 fn zsh_wrapper_supports_dash_goto_and_completion() {
+    if !has_shell("zsh") {
+        return;
+    }
     let sandbox = Sandbox::new();
     let alpha = sandbox.project("alpha");
     let beta = sandbox.project("beta");

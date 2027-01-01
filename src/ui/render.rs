@@ -11,7 +11,7 @@ use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::matcher;
 use crate::output;
@@ -43,22 +43,26 @@ pub fn draw(
     if color && let Some(text) = palette.theme.tui(Role::Text) {
         frame.render_widget(Block::default().style(Style::new().fg(text)), area);
     }
-    let inner = if border && area.height >= 5 {
+    let inner = if border && area.height >= 5 && area.width >= 4 {
         let block = Block::bordered().border_style(palette.border());
         frame.render_widget(block.clone(), area);
         block.inner(area)
     } else {
-        // A bordered box under five rows cannot fit the list, the input and
-        // the status line; an invisible y/N confirmation must never be armed.
+        // A bordered box under five rows (or narrower than four columns)
+        // cannot fit the list, the input and the status line; an invisible
+        // y/N confirmation must never be armed.
         area
     };
 
     // The detail pane only makes sense over the project list.
     let details = picker.details_visible();
-    // A box shorter than the input row plus the status row has no room for
-    // either; drawing a partial layout would leave an invisible confirmation
-    // armed.
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    // A single row cannot fit input + status; show the status (which carries
+    // an armed y/N confirmation) instead of hiding it.
     if inner.height < 2 {
+        draw_status(frame, inner, picker, &palette);
         return;
     }
     // The box keeps its height: the pane takes rows from the list.
@@ -286,9 +290,14 @@ fn draw_palette(frame: &mut Frame, area: Rect, picker: &mut Picker, palette: &Pa
 
 fn draw_help(frame: &mut Frame, area: Rect, picker: &mut Picker, palette: &Palette) {
     picker.set_list_geometry(area, 0);
+    let capacity = area.height as usize;
+    let start = picker
+        .help_scroll()
+        .min(HELP.len().saturating_sub(capacity));
     let lines: Vec<Line> = HELP
         .iter()
-        .take(area.height as usize)
+        .skip(start)
+        .take(capacity)
         .map(|(keys, description)| {
             Line::from(vec![
                 Span::styled(format!("  {keys:<14}"), palette.accent()),
@@ -397,13 +406,14 @@ fn draw_details(
             palette.dim(),
         )));
     }
-    lines.push(Line::from(Span::styled(
-        match branch {
-            Some(branch) => format!("branch: {}", crate::sanitize::text(&branch)),
-            None => String::new(),
-        },
-        palette.dim(),
-    )));
+    // Non-git projects have no branch row: pushing an empty one only clipped
+    // the notes/history below it off the fixed-height pane.
+    if let Some(branch) = branch {
+        lines.push(Line::from(Span::styled(
+            format!("branch: {}", crate::sanitize::text(&branch)),
+            palette.dim(),
+        )));
+    }
     if !history.is_empty() {
         let rendered = output::format_times(&history, Utc::now());
         lines.push(Line::from(Span::styled(
@@ -447,41 +457,88 @@ fn draw_input(frame: &mut Frame, area: Rect, picker: &Picker, palette: &Palette)
 
     // The search box and prompt inputs are renderers too.
     let text = crate::sanitize::text(&text);
-    let columns = Layout::horizontal([Constraint::Min(0), Constraint::Length(12)]).split(area);
-    let line = Line::from(vec![
-        Span::styled(prompt.clone(), palette.accent()),
-        Span::raw(text.clone()),
-    ]);
-    frame.render_widget(Paragraph::new(line), columns[0]);
 
-    let (position, count) = match picker.mode() {
-        Mode::Palette => (
+    // The counter is sized to its text (a fixed 12 columns truncated
+    // `created · 1/3`), and the sort label belongs to the project list only:
+    // Palette, Health, and Help have no sort order.
+    let count = match picker.mode() {
+        Mode::Help => String::new(),
+        Mode::Palette => counter_text(
             picker.palette().selected + 1,
             picker.palette_matches().len(),
+            None,
         ),
-        Mode::Health => (picker.health_selected() + 1, picker.issues().len()),
-        _ => (picker.selected() + 1, picker.total_len()),
+        Mode::Health => counter_text(picker.health_selected() + 1, picker.issues().len(), None),
+        Mode::Search | Mode::Nav | Mode::Prompt => {
+            let sort =
+                (picker.sort() != crate::cli::SortBy::Used).then(|| sort_label(picker.sort()));
+            counter_text(picker.selected() + 1, picker.total_len(), sort)
+        }
     };
-    let count = if count == 0 {
-        "0/0".to_owned()
-    } else if picker.sort() == crate::cli::SortBy::Used {
-        format!("{position}/{count}")
+    let counter_width = u16::try_from(UnicodeWidthStr::width(count.as_str())).unwrap_or(u16::MAX);
+    let (input_area, counter_area) = if counter_width > 0 && counter_width < area.width {
+        let columns =
+            Layout::horizontal([Constraint::Min(0), Constraint::Length(counter_width)]).split(area);
+        (columns[0], Some(columns[1]))
     } else {
-        // The active sort is worth showing once it is not the default.
-        format!("{} · {position}/{count}", sort_label(picker.sort()))
+        (area, None)
     };
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(count, palette.dim()))).alignment(Alignment::Right),
-        columns[1],
-    );
+
+    // Long inputs scroll horizontally so the cursor stays inside the box:
+    // keep the prompt and the tail of the text that fits beside it.
+    let prompt_width = UnicodeWidthStr::width(prompt.as_str());
+    let budget = usize::from(input_area.width).saturating_sub(prompt_width);
+    let shown = visible_input(&text, budget);
+    let line = Line::from(vec![
+        Span::styled(prompt.clone(), palette.accent()),
+        Span::raw(shown.clone()),
+    ]);
+    frame.render_widget(Paragraph::new(line), input_area);
+
+    if let Some(counter_area) = counter_area {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(count, palette.dim())))
+                .alignment(Alignment::Right),
+            counter_area,
+        );
+    }
 
     if cursor {
-        let offset =
-            UnicodeWidthStr::width(prompt.as_str()) + UnicodeWidthStr::width(text.as_str());
-        if let Some(pos) = input_cursor(columns[0], offset) {
+        let offset = prompt_width + UnicodeWidthStr::width(shown.as_str());
+        if let Some(pos) = input_cursor(input_area, offset) {
             frame.set_cursor_position(pos);
         }
     }
+}
+
+/// Renders the `position/count` counter, with the sort label in front when it
+/// differs from the default order.
+fn counter_text(position: usize, count: usize, sort: Option<&str>) -> String {
+    if count == 0 {
+        return "0/0".to_owned();
+    }
+    match sort {
+        Some(label) => format!("{label} · {position}/{count}"),
+        None => format!("{position}/{count}"),
+    }
+}
+
+/// The longest suffix of `text` that fits in `budget` display columns.
+fn visible_input(text: &str, budget: usize) -> String {
+    if UnicodeWidthStr::width(text) <= budget {
+        return text.to_owned();
+    }
+    let mut used = 0;
+    let mut start = text.len();
+    for (index, character) in text.char_indices().rev() {
+        let width = UnicodeWidthChar::width(character).unwrap_or(0);
+        if used + width > budget {
+            break;
+        }
+        used += width;
+        start = index;
+    }
+    text[start..].to_owned()
 }
 
 /// Computes the cursor position inside `column`, or `None` when the column has
@@ -533,7 +590,7 @@ fn hint(mode: Mode) -> &'static str {
         }
         Mode::Prompt => "enter: apply · esc: back",
         Mode::Palette => "type to filter actions (no j/k) · j/k move · enter: run · esc: close",
-        Mode::Help => "esc: back",
+        Mode::Help => "j/k scroll · esc: back",
         Mode::Health => "j/k move · enter: relocate · x: remove · r: re-check · esc: back",
     }
 }
@@ -721,6 +778,146 @@ mod tests {
         ] {
             assert!(!hint(mode).is_empty(), "{mode:?}");
         }
+    }
+
+    fn draw_text(picker: &mut Picker, width: u16, height: u16, border: bool) -> String {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|frame| draw(frame, picker, None, false, border))
+            .expect("draw");
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn non_git_details_show_both_notes_without_a_blank_branch_row() {
+        let mut project = crate::project::Project::for_test("alpha", "/tmp/alpha");
+        project.notes = vec!["first note".to_owned(), "second note".to_owned()];
+        let mut picker = Picker::new(vec![project], crate::matcher::MatcherConfig::DEFAULT);
+        // Toggle the details pane through the palette.
+        picker.handle_key(ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Tab,
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        ));
+        picker.handle_key(ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Char(':'),
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        ));
+        for ch in "details".chars() {
+            picker.handle_key(ratatui::crossterm::event::KeyEvent::new(
+                ratatui::crossterm::event::KeyCode::Char(ch),
+                ratatui::crossterm::event::KeyModifiers::NONE,
+            ));
+        }
+        picker.handle_key(ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Enter,
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        ));
+        let text = draw_text(&mut picker, 80, 24, false);
+        assert!(text.contains("note 1: first note"), "{text}");
+        assert!(text.contains("note 2: second note"), "{text}");
+        assert!(text.contains("uses: 0"), "{text}");
+    }
+
+    #[test]
+    fn input_counter_is_sized_to_its_text_and_only_projects_show_the_sort() {
+        let mut picker = test_picker();
+        // Sort by created: the counter text is 13 columns wide.
+        picker.handle_key(ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Tab,
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        ));
+        picker.handle_key(ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Char(':'),
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        ));
+        for ch in "created".chars() {
+            picker.handle_key(ratatui::crossterm::event::KeyEvent::new(
+                ratatui::crossterm::event::KeyCode::Char(ch),
+                ratatui::crossterm::event::KeyModifiers::NONE,
+            ));
+        }
+        picker.handle_key(ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Enter,
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        ));
+        let text = draw_text(&mut picker, 80, 24, false);
+        assert!(
+            text.contains("created · 1/1"),
+            "counter not truncated: {text}"
+        );
+
+        // The palette shows its own index counter without the sort label.
+        picker.handle_key(ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Char(':'),
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        ));
+        let text = draw_text(&mut picker, 80, 24, false);
+        assert!(!text.contains("created · "), "sort label leaked: {text}");
+
+        // Health view: same.
+        picker.set_issues(vec![]);
+        let text = draw_text(&mut picker, 80, 24, false);
+        assert!(!text.contains("created · "), "sort label leaked: {text}");
+        assert!(text.contains("0/0"), "{text}");
+    }
+
+    #[test]
+    fn long_inputs_scroll_horizontally_to_show_the_tail() {
+        let mut picker = test_picker();
+        picker.set_query("abcdefghijklmnopqrstuvwxyz".to_owned());
+        let text = draw_text(&mut picker, 20, 24, false);
+        assert!(
+            text.contains("lmnopqrstuvwxyz"),
+            "tail must scroll into view: {text}"
+        );
+        assert!(!text.contains("abcdefgh"), "head scrolls off: {text}");
+    }
+
+    #[test]
+    fn a_one_row_or_two_column_frame_still_shows_an_armed_confirmation() {
+        let mut picker = test_picker();
+        picker.ask_remove();
+
+        // Width 2: the border is dropped instead of leaving a zero-width status.
+        let text = draw_text(&mut picker, 2, 5, true);
+        assert!(text.contains("re"), "confirmation must be visible: {text}");
+
+        // Height 1: the status row is the one row drawn.
+        let text = draw_text(&mut picker, 40, 1, true);
+        assert!(
+            text.contains("remove `alpha`? y/N"),
+            "confirmation must be visible at one row: {text}"
+        );
+    }
+
+    #[test]
+    fn help_view_scrolls_to_the_last_lines() {
+        let mut picker = test_picker();
+        picker.handle_key(ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Tab,
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        ));
+        picker.handle_key(ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Char('?'),
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        ));
+        let text = draw_text(&mut picker, 80, 10, false);
+        assert!(text.contains("half-page moves"), "{text}");
+        assert!(!text.contains("answer a confirmation"), "{text}");
+
+        picker.handle_key(ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Char('G'),
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        ));
+        let text = draw_text(&mut picker, 80, 10, false);
+        assert!(text.contains("answer a confirmation"), "{text}");
     }
 
     #[test]

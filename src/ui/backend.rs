@@ -23,8 +23,16 @@ use ratatui::layout::{Position, Size};
 /// (ratatui re-anchors the inline viewport).
 const CURSOR_QUERY_TIMEOUT: Duration = Duration::from_millis(1000);
 
-/// Longest buffer worth keeping for reports: two of `ESC [ 65535 ; 65535 R`.
+/// Longest sliding window kept for parsing a report: two of
+/// `ESC [ 65535 ; 65535 R`.
 const MAX_REPORT_BYTES: usize = 64;
+
+/// Total bytes one query may read (and drain) while looking for the report.
+/// Mouse-motion reports arrive in bursts at startup and during a resize; a
+/// 64-byte cap filled after five of them and left the tail of a torn sequence
+/// queued as typed input. The parser still only keeps a 64-byte sliding
+/// window, so memory stays bounded while the queue is consumed.
+const MAX_SCAN_BYTES: usize = 4096;
 
 pub struct TtyBackend {
     /// Drawing and every other escape sequence.
@@ -143,15 +151,23 @@ fn query_cursor_position(tty: &mut File) -> io::Result<Option<Position>> {
 /// `parse_cursor_report` on each `'R'` keeps reading until the real report
 /// lands.
 fn read_cursor_report(tty: &mut impl Read, deadline: Instant) -> io::Result<Option<Position>> {
-    let mut reply = Vec::with_capacity(MAX_REPORT_BYTES);
+    // Only the tail is parsed (a sliding window); the scan budget bounds how
+    // much queued mouse traffic is consumed before giving up.
+    let mut window: Vec<u8> = Vec::with_capacity(MAX_REPORT_BYTES);
+    let mut scanned = 0usize;
     let mut byte = [0u8; 1];
-    while reply.len() < MAX_REPORT_BYTES {
+    while scanned < MAX_SCAN_BYTES {
         match tty.read(&mut byte) {
             Ok(0) => break,
             Ok(_) => {
-                reply.push(byte[0]);
+                scanned += 1;
+                window.push(byte[0]);
+                if window.len() > MAX_REPORT_BYTES {
+                    let excess = window.len() - MAX_REPORT_BYTES;
+                    window.drain(..excess);
+                }
                 if byte[0] == b'R'
-                    && let Some(position) = parse_cursor_report(&reply)
+                    && let Some(position) = parse_cursor_report(&window)
                 {
                     return Ok(Some(position));
                 }
@@ -166,7 +182,7 @@ fn read_cursor_report(tty: &mut impl Read, deadline: Instant) -> io::Result<Opti
             Err(err) => return Err(err),
         }
     }
-    Ok(parse_cursor_report(&reply))
+    Ok(parse_cursor_report(&window))
 }
 
 /// Writes `ESC [ 6 n`, retrying a non-blocking writer until `deadline`.
@@ -197,8 +213,8 @@ fn write_query(tty: &mut impl std::io::Write, deadline: Instant) -> io::Result<b
     Ok(true)
 }
 
-/// Reads and discards up to one report's worth of bytes already queued on the
-/// tty.
+/// Reads and discards up to [`MAX_SCAN_BYTES`] of bytes already queued on the
+/// tty (late reports, mouse-motion bursts from startup/resize).
 ///
 /// Only bytes that are already there are touched, so the drain cannot eat
 /// input typed after the query; input queued *before* it may be discarded
@@ -206,7 +222,7 @@ fn write_query(tty: &mut impl std::io::Write, deadline: Instant) -> io::Result<b
 /// byte bound keeps a terminal spewing output from stalling the query.
 fn drain_queued(tty: &mut File) {
     let mut byte = [0u8; 1];
-    for _ in 0..MAX_REPORT_BYTES {
+    for _ in 0..MAX_SCAN_BYTES {
         match tty.read(&mut byte) {
             Ok(0) => break,
             Ok(_) => {}
@@ -362,6 +378,31 @@ mod tests {
             "an expired deadline means the query is unanswered"
         );
         assert!(stalled.out.is_empty(), "nothing partial is written");
+    }
+
+    #[test]
+    fn read_cursor_report_scans_past_a_mouse_motion_burst() {
+        // Five 16-byte mouse-move packets (the old 64-byte cap) followed by
+        // the real report: the report must still be found.
+        let mut stream = Vec::new();
+        for row in 1..=8u16 {
+            stream.extend_from_slice(format!("\x1b[<35;10;{row}M").as_bytes());
+        }
+        stream.extend_from_slice(b"\x1b[12;4R");
+        let mut cursor = io::Cursor::new(stream);
+        let pos = read_cursor_report(&mut cursor, Instant::now() + Duration::from_secs(1))
+            .expect("read")
+            .expect("position");
+        assert_eq!(pos, Position { x: 3, y: 11 });
+
+        // Without a report the huge stream returns None (bounded, no panic).
+        let mut noise = vec![b'x'; MAX_SCAN_BYTES * 2];
+        noise.extend_from_slice(b"junk");
+        let mut cursor = io::Cursor::new(noise);
+        assert_eq!(
+            read_cursor_report(&mut cursor, Instant::now() + Duration::from_secs(1)).expect("read"),
+            None
+        );
     }
 
     #[test]

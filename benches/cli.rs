@@ -172,6 +172,9 @@ impl Fixture {
     fn command(&self) -> Command {
         let mut command = Command::new(&self.bin);
         command
+            .env_remove("OVERDOSECD_CONFIG")
+            .env_remove("OVERDOSECD_COLOR")
+            .env_remove("OVERDOSECD_THEME")
             .env("OVERDOSECD_DATA_DIR", &self.data_dir)
             .env("HOME", self.root.path())
             .env("XDG_CONFIG_HOME", self.root.path().join("config"))
@@ -321,7 +324,7 @@ fn bench_cli(c: &mut Criterion) {
                             "goto tracked",
                         )
                     },
-                    BatchSize::SmallInput,
+                    BatchSize::PerIteration,
                 );
             });
         }
@@ -374,7 +377,7 @@ fn bench_import(c: &mut Criterion) {
                     .expect("run import");
                 checked(output, "import autojump")
             },
-            BatchSize::SmallInput,
+            BatchSize::PerIteration,
         );
     });
     group.finish();

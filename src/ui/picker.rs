@@ -20,7 +20,7 @@ use crate::discovery::{self, Dir, HomeMatch};
 use crate::matcher::{self, MatcherConfig};
 use crate::project::{self, Project, TermKind};
 
-use super::actions::{self, Action, PromptKind};
+use super::actions::{self, Action, HELP, PromptKind};
 
 /// Rows the wheel moves per notch.
 const MOUSE_SCROLL_STEP: isize = 3;
@@ -186,6 +186,8 @@ pub struct Picker {
     force_home: bool,
     issues: Vec<IssueRow>,
     health_selected: usize,
+    /// First help line shown; `j`/`k` (and PgUp/PgDn) scroll the Help view.
+    help_scroll: usize,
     /// Cached `!path.exists()` per project, filled on demand.
     missing: Vec<bool>,
     /// Rows the list area last had; half of it is a page step.
@@ -226,6 +228,7 @@ impl Picker {
             force_home: false,
             issues: Vec::new(),
             health_selected: 0,
+            help_scroll: 0,
             missing: Vec::new(),
             viewport: 10,
             list_area: None,
@@ -300,6 +303,11 @@ impl Picker {
         self.health_selected
     }
 
+    /// First Help line to draw (clamped by the renderer to the visible window).
+    pub fn help_scroll(&self) -> usize {
+        self.help_scroll
+    }
+
     /// The highlighted project, when a project row is selected.
     pub fn selected_project(&self) -> Option<&Project> {
         if self.selected >= self.entries.len() {
@@ -352,6 +360,9 @@ impl Picker {
     /// Enables or disables the fallback (`[discovery] home`).
     pub fn set_home_enabled(&mut self, enabled: bool) {
         self.home_enabled = enabled;
+        if !enabled {
+            self.force_home = false;
+        }
         if !enabled && !self.home.is_empty() {
             self.home.clear();
             // Clearing rows shrinks `total_len`; the highlight must not stay
@@ -364,11 +375,12 @@ impl Picker {
     pub fn is_missing(&self, position: usize) -> bool {
         self.entries.get(position).is_some_and(|&index| {
             // The cached flags cover every project once `hide missing` asks
-            // for them; the stat is the fallback until then.
+            // for them; the stat is the fallback until then. A planted
+            // relative path is never probed against `$PWD`.
             self.missing
                 .get(index)
                 .copied()
-                .unwrap_or_else(|| !self.projects[index].path.exists())
+                .unwrap_or_else(|| !is_live(&self.projects[index].path))
         })
     }
 
@@ -516,7 +528,9 @@ impl Picker {
         self.refilter(None);
     }
 
-    /// Applies a confirmed pin flip to the in-memory copies.
+    /// Applies a confirmed pin flip to the in-memory copies; used by tests
+    /// (the event loop reloads the store instead).
+    #[cfg(test)]
     pub fn set_pinned_ids(&mut self, ids: &[String], pinned: bool) {
         let ids: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
         for project in self.projects.iter_mut() {
@@ -553,6 +567,11 @@ impl Picker {
     /// (multiplexers wrap paste in bracketed-paste envelopes) or bidi controls
     /// must never end up in a query or a prompt value.
     pub fn insert_text(&mut self, text: &str) {
+        // A paste must not edit the query/prompt underneath an armed y/N
+        // confirmation (keys are already ignored there).
+        if self.confirm.is_some() {
+            return;
+        }
         let text: String = text
             .chars()
             .filter(|ch| !crate::sanitize::is_dangerous(*ch))
@@ -590,8 +609,17 @@ impl Picker {
             Mode::Prompt => self.handle_prompt(key, ctrl),
             Mode::Palette => self.handle_palette(key, ctrl),
             Mode::Help => {
-                if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?')) {
-                    self.set_mode(self.return_mode);
+                match key.code {
+                    KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?') => {
+                        self.set_mode(self.return_mode);
+                    }
+                    KeyCode::Char('j') | KeyCode::Down => self.move_help(1),
+                    KeyCode::Char('k') | KeyCode::Up => self.move_help(-1),
+                    KeyCode::PageDown | KeyCode::Char(' ') => self.move_help(5),
+                    KeyCode::PageUp => self.move_help(-5),
+                    KeyCode::Char('g') | KeyCode::Home => self.help_scroll = 0,
+                    KeyCode::Char('G') | KeyCode::End => self.help_scroll = HELP.len(),
+                    _ => {}
                 }
                 Outcome::Continue
             }
@@ -632,8 +660,12 @@ impl Picker {
     }
 
     fn handle_confirm(&mut self, key: KeyEvent) -> Outcome {
+        // Ctrl/Alt chords never confirm: Ctrl+y, Alt+y (and their n
+        // counterparts) are ignored like any other key behind a y/N prompt.
+        let modified = key.modifiers.contains(KeyModifiers::CONTROL)
+            || key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') => {
+            KeyCode::Char('y') | KeyCode::Char('Y') if !modified => {
                 let Some(confirm) = self.confirm.take() else {
                     return Outcome::Continue;
                 };
@@ -646,7 +678,12 @@ impl Picker {
                     }),
                 }
             }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+            KeyCode::Char('n') | KeyCode::Char('N') if !modified => {
+                self.confirm = None;
+                self.set_status("cancelled", false);
+                Outcome::Continue
+            }
+            KeyCode::Esc => {
                 self.confirm = None;
                 self.set_status("cancelled", false);
                 Outcome::Continue
@@ -718,7 +755,7 @@ impl Picker {
             }
             KeyCode::Char('?') => {
                 self.return_mode = Mode::Nav;
-                self.set_mode(Mode::Help);
+                self.open_help();
                 Outcome::Continue
             }
             KeyCode::Tab | KeyCode::Char('i') | KeyCode::Char('/') => {
@@ -876,6 +913,10 @@ impl Picker {
                 Outcome::Continue
             }
             Action::SearchHome => {
+                if !self.home_enabled {
+                    self.set_status("home search is disabled ([discovery] home = false)", true);
+                    return Outcome::Continue;
+                }
                 self.force_home = !self.force_home;
                 self.refilter(None);
                 self.set_status(
@@ -896,7 +937,7 @@ impl Picker {
             Action::Migrate => Outcome::Run(RunAction::Migrate),
             Action::Help => {
                 self.return_mode = self.mode;
-                self.set_mode(Mode::Help);
+                self.open_help();
                 Outcome::Continue
             }
             Action::Quit => Outcome::Cancel,
@@ -1111,13 +1152,30 @@ impl Picker {
         ids
     }
 
+    /// Opens the Help view at the top.
+    fn open_help(&mut self) {
+        self.help_scroll = 0;
+        self.set_mode(Mode::Help);
+    }
+
+    /// Scrolls the Help view by `delta` lines, clamped to its length.
+    fn move_help(&mut self, delta: isize) {
+        self.help_scroll = self
+            .help_scroll
+            .saturating_add_signed(delta)
+            .min(HELP.len());
+    }
+
     /// The status for an action that needs an indexed project.
     fn no_target(&mut self) {
-        let message = if self.selected_home().is_some() {
-            "home match is not indexed yet — ^a adds it"
-        } else {
-            "nothing selected"
-        };
+        // The home hint only belongs to the project list: in the Health view
+        // `selected` indexes issues, not home rows.
+        let message =
+            if matches!(self.mode, Mode::Search | Mode::Nav) && self.selected_home().is_some() {
+                "home match is not indexed yet — ^a adds it"
+            } else {
+                "nothing selected"
+            };
         self.set_status(message, true);
     }
 
@@ -1230,7 +1288,7 @@ impl Picker {
             self.missing = self
                 .projects
                 .iter()
-                .map(|project| !project.path.exists())
+                .map(|project| !is_live(&project.path))
                 .collect();
         }
         &self.missing
@@ -1240,6 +1298,12 @@ impl Picker {
     fn page(&self) -> isize {
         (self.viewport / 2).max(1) as isize
     }
+}
+
+/// Whether a stored path is a live directory: a relative row is never probed
+/// (it would resolve against `$PWD`) and counts as missing.
+fn is_live(path: &std::path::Path) -> bool {
+    path.is_absolute() && path.exists()
 }
 
 /// The human label for a sort order; also the picker status's wording.
@@ -2232,5 +2296,100 @@ mod home_tests {
         picker.set_home_enabled(false);
         assert_eq!(picker.total_len(), 0);
         assert!(!picker.needs_home());
+    }
+
+    #[test]
+    fn paste_and_modified_keys_do_not_bypass_an_armed_confirmation() {
+        let mut picker = fixture(&["alpha"]);
+        assert_eq!(
+            picker.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL)),
+            Outcome::Continue
+        );
+        assert!(picker.confirm().is_some(), "removal confirmation armed");
+
+        // A paste must not edit the query underneath the y/N prompt.
+        picker.insert_text("pasted");
+        assert_eq!(picker.query(), "", "paste ignored while confirming");
+        assert!(picker.confirm().is_some());
+
+        // Ctrl+y and Alt+y are not confirmations.
+        for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            let outcome = picker.handle_key(KeyEvent::new(KeyCode::Char('y'), modifiers));
+            assert_eq!(outcome, Outcome::Continue);
+            assert!(
+                picker.confirm().is_some(),
+                "modified y must not confirm: {modifiers:?}"
+            );
+        }
+
+        // A plain y still confirms.
+        assert_eq!(
+            picker.handle_key(key(KeyCode::Char('y'))),
+            Outcome::Run(RunAction::Remove {
+                ids: vec!["alpha".to_owned()]
+            })
+        );
+        assert!(picker.confirm().is_none());
+    }
+
+    #[test]
+    fn help_scrolls_past_the_first_screenful() {
+        let mut picker = fixture(&["alpha"]);
+        picker.handle_key(key(KeyCode::Tab));
+        picker.handle_key(key(KeyCode::Char('?')));
+        assert_eq!(picker.mode(), Mode::Help);
+        assert_eq!(picker.help_scroll(), 0);
+
+        picker.handle_key(key(KeyCode::Char('G')));
+        assert_eq!(picker.help_scroll(), HELP.len());
+        picker.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(picker.help_scroll(), HELP.len() - 1);
+        picker.handle_key(key(KeyCode::Char('g')));
+        assert_eq!(picker.help_scroll(), 0);
+        picker.handle_key(key(KeyCode::Char('?')));
+        assert_eq!(picker.mode(), Mode::Nav, "? closes help again");
+
+        // Reopening starts at the top even after scrolling.
+        picker.handle_key(key(KeyCode::Char('?')));
+        picker.handle_key(key(KeyCode::PageDown));
+        assert_eq!(picker.help_scroll(), 5);
+        picker.handle_key(key(KeyCode::Esc));
+        picker.handle_key(key(KeyCode::Char('?')));
+        assert_eq!(picker.help_scroll(), 0, "reopening resets the scroll");
+    }
+
+    #[test]
+    fn search_home_action_refuses_when_home_is_disabled() {
+        let mut picker = fixture(&["alpha"]);
+        picker.set_home_enabled(false);
+        assert_eq!(picker.run_action(Action::SearchHome), Outcome::Continue);
+        assert!(!picker.force_home, "the toggle must not flip");
+        let status = picker.status().expect("status");
+        assert!(
+            status.error && status.text.contains("disabled"),
+            "{}",
+            status.text
+        );
+    }
+
+    #[test]
+    fn no_target_in_health_never_shows_the_home_hint() {
+        let mut picker = fixture(&["alpha"]);
+        picker.set_issues(Vec::new());
+        assert_eq!(picker.mode(), Mode::Health);
+        picker.no_target();
+        let status = picker.status().expect("status");
+        assert_eq!(status.text, "nothing selected");
+    }
+
+    #[test]
+    fn disabling_home_also_clears_forced_home() {
+        let mut picker = fixture(&["overdosecd"]);
+        picker.set_home_dirs(vec![home_dir("notes", false)]);
+        picker.set_query("notes".into());
+        picker.run_action(Action::SearchHome);
+        assert!(picker.force_home);
+        picker.set_home_enabled(false);
+        assert!(!picker.force_home);
     }
 }

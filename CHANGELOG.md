@@ -6,94 +6,104 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.4.5] - 2026-12-31
 
-Full-repository audit and hardening pass (16 findings) plus ergonomic
-additions: closes symlink/FIFO and relative-path gaps, hardens the shell
-wrappers and entry-profile guard, fixes picker Health/mouse/cursor-query bugs,
-tightens scale and docs, and adds `ocd -`, worktree branch completion,
-`list --tag`/`--pinned`, bare `info`, and picker note creation.
+Full-repository audit and hardening pass plus new jump and picker conveniences.
+
+The audit closed shell-completion injection, relative-path escapes, database and sidecar hangs, hostile git config blowups, entry-command quoting, export data loss, migration recovery, schema races, clock skew, and picker terminal cleanup. New in this release: `ocd -`, `ocd goto` jumping, worktree branch completion, `list --tag`/`--pinned`, bare `info`, and picker notes.
 
 ### Added
 
-- `ocd -` / `overdosecd goto -` jumps straight to the most recently used
-  indexed project other than the one containing `$PWD` (skipping vanished
-  intermediates, failing closed on unsafe/relative paths, honoring
-  `--no-track`, and keeping `ocd --cmd -` CLI-only).
-- Worktree branch completion in `overdosecd complete`: prefixes containing `:`
-  resolve live `Branch::Named` branches from the matched project's current
-  checkout and existing sibling worktrees (skipping detached, vanished, and
-  unsafe names), with Bash `COMP_WORDBREAKS` colon-splitting support so
-  `ocd <repo>:<TAB>` and `ocd <repo>:<prefix><TAB>` work across bash, zsh, and
-  fish without extra git I/O on normal completions.
-- `list --tag <TAG>` (repeatable, AND, case-insensitive) and `list --pinned`
-  filters, with dedicated empty-list messages.
+- `ocd -` / `overdosecd goto -` jumps to the most recently used project other
+  than the current one, skipping vanished directories and honoring
+  `--no-track`; `ocd --cmd -` stays CLI-only.
+- `ocd goto <name>` now changes directory like a normal jump, so projects whose
+  names collide with subcommands work directly; `ocd --cmd goto <name>` and
+  `overdosecd goto <name>` remain print-only for scripts.
+- Live `<project>:<branch>` worktree completion after a colon, covering its
+  current checkout and sibling worktrees (skipping detached, vanished, and
+  unsafe names). Bash handles its colon word-breaking split.
+- `list --tag TAG` (repeatable, all must match) and `list --pinned` filters
+  with dedicated empty-list messages.
 - Bare `overdosecd info` defaults to the most specific indexed project
-  containing `$PWD` (reusing `project::for_cwd`, omitting the `match:` row).
-- Action palette `add a note` (`Action::NoteAdd` / `PromptKind::NoteAdd`) in
-  the interactive picker so single-line notes can be added without leaving the
-  TUI.
+  containing the current directory.
+- Action palette "add a note" so single-line notes can be added without leaving
+  the picker.
+- `list --json` now exports the full store, including notes and entry profiles.
 
 ### Security
 
-- Refuse relative jump targets in `goto` and `ui` through shared
-  `output::print_jump_path`, filter relative paths in `discovery::load_cache`,
-  flag them in `doctor`, and harden wrappers with `builtin cd --` and
-  `enter <shell> --`.
-- Open `hook-visits.lock` and `projects.json.migrate.lock` with
-  `O_NOFOLLOW | O_NONBLOCK`, mode `0600`, and `is_file()` checks so a planted
-  FIFO cannot hang `cd` and a symlink is never followed.
-- Check SQLite sidecars (`-wal`, `-shm`, `-journal`) for symlinks alongside
-  `projects.db`, run symlink refusal before `.exists()` in every store entry
-  point, write the migration marker via `paths::write_private`, and inspect
-  `hook-visits.*` permissions, sidecar symlinks, and owner write bits in
-  `doctor`.
-- Cap and non-blockingly read `config.toml` (`1 MiB`, `open_follow_io`) so a
-  FIFO or oversized config cannot hang or exhaust memory while keeping
-  dotfile-manager symlinks working.
-- Require `_ZO_DATA_DIR`, `AUTOJUMP_DATA_DIR`, and `ZSHZ_DATA` to be absolute
-  paths per `SECURITY.md`.
-- Escape terminal-dangerous characters inside `Error::Io` / `Error::Json`
-  display strings and emit `\uXXXX` escapes in `list --json`.
+- Bash completion shell-quotes every candidate, so spaces and shell
+  metacharacters in project names or git branch names cannot execute when
+  pasted. Zsh and fish completion gained the missing first-word flags
+  (`--ui`, `--help`, `--version`), safer quoting, and no duplicate flags.
+- The database and its WAL/SHM/journal sidecars refuse FIFOs, sockets, devices,
+  and directories as well as symlinks, and SQLite opens with a no-follow flag
+  after canonicalizing the parent directory. A planted FIFO no longer hangs
+  every command and shell prompt.
+- Hostile `.git/config` files are bounded: `url.<base>.insteadOf` bases are
+  validated once and capped per file (4096 rules), `includeIf` conditions are
+  evaluated once per section, and over-long or empty `gitdir:` patterns are
+  rejected before matching.
+- `enter` commands are shell-quoted and evaluated in isolation, and the `cd`
+  hook can never fail the `cd` (even under `set -e`). A bad data directory or
+  unset home only warns for the hook and `enter`.
+- Stored paths are checked for absoluteness before any filesystem or git read
+  in worktree lookup, `info`, `list`, `doctor --refresh`, import dry-run, and
+  the picker, so a planted relative row cannot probe the current directory.
+- `doctor` now checks sidecar and migration-lock permissions, treats a
+  directory replaced by a regular file as stale, and reports a broken config
+  symlink instead of silently falling back to defaults.
+- XDG directory variables work without a home directory; `~//` and `.//`
+  include patterns no longer resolve to filesystem root; invalid trailing
+  slashes, `[include "sub"]` subsections, and empty `gitdir:` conditions no
+  longer misbehave.
+- Relative override paths remain refused, symlinks on store files remain
+  refused, and config reads stay capped and non-blocking.
 
 ### Fixed
 
-- Wrap `enter` commands in a multiline group in bash/zsh (`{\n...\n} || ...`)
-  and newline-separated `or` in fish so trailing `#` comments, `;`, or `&` do
-  not break the failure warning; end every `ocd` jump branch with `return 0`.
-- Support leading `ocd --no-track` across bash, zsh, and fish wrappers and
-  completions, guard `--query="$*"` with `IFS=' '`, and pass `--` to
-  `overdosecd complete`.
-- Keep reading cursor-position reports past bare `'R'` bytes (e.g. typing `R`
-  or F3) and require ASCII digits in `parse_cursor_report`.
-- Sanitize and trim `--since` when printing the empty `list --since` message.
-- Park colliding paths during `SqliteStore::apply_diff` and `save` so path
-  swaps/chains no longer hit `UNIQUE constraint failed: projects.path`.
-- Track claimed targets in `doctor --fix`, detect git/kind metadata outside the
-  write lock via `doctor::prepare_repairs`, update `project.kind` on relocate,
-  flag invalid profile env keys in `doctor`, and revalidate `id` before
-  `NameTaken` in `rename`.
-- Refresh Health rows after `remove` and `repath` in the picker, close the
-  `repath` prompt on success, ignore mouse events behind confirmations / Help /
-  Prompt, ignore `Alt+char` in the palette, and guard cursor placement on
-  zero-width bordered input columns.
-- Fix `discovery::scan` `max_depth` off-by-one so depths `1..=max_depth` are
-  included, reject `--max-depth 0`, clamp future `scanned_at` in `load_cache`,
-  canonicalize worktree paths, and preserve trailing `/` in `~/` and `./`
-  `gitdir:` patterns.
-- Serialize concurrent legacy migrations with `projects.json.migrate.lock`,
-  ignore symlinked recovery backups, include `completions` in lenient startup
-  dispatch, validate schema version before creating a backup, and clean up temp
-  files on `write_private` failures with a monotonic counter.
-- Batch picker `alias`/`tag` prompts across marked rows (`m`), matching
-  `README.md` and `AGENTS.md`.
-- Update documentation drift (`README.md` Rust 1.100 and `list --since`,
-  `output::format_times` comment).
+- `enter` no longer breaks on comments, trailing backslashes, or syntax errors,
+  and a command error never drops the exports above it.
+- Stale migration markers are cleaned up, manual `migrate` reports an
+  interrupted migration instead of "already migrated", duplicate project ids
+  are rejected with the JSON index restored, backup files never collide or
+  delete each other, and a concurrent schema upgrade never silently touches a
+  newer schema.
+- Future timestamps are clamped in the home cache and imports; duplicate
+  import paths (for example a symlink and its real directory) merge keeping
+  the highest score and newest timestamp; dry-run names are trimmed like real
+  imports.
+- Picker fixes: no blank branch row hiding notes or history, pasted text
+  ignored behind a confirmation, scrollable help, a fitting and scrolling input
+  line, visible confirmations in tiny frames, Health and Migrate and partial
+  pin actions reload the index, repath distinguishes a taken path from a
+  removed project, modified `y`/`n` keys no longer confirm, and the
+  search-home action respects `[discovery] home = false`.
+- `profile env remove` can delete an invalid key that `doctor` flagged;
+  `import --min-score` accepts negative values.
+- Parser polish: legacy index version 0 is rejected, sockets and raced symlinks
+  are quarantined or mapped correctly, a second `core.bare` value wins, and
+  name-collision checks use the same Unicode case fold as `doctor`.
+- Repeated reads show one consistent snapshot, profiles without environment
+  variables are stored without a JSON blob, and new note-less projects skip a
+  needless note write.
+- Benchmarks reset state per iteration; tests and the pty smoke harness scrub
+  host environment overrides, drain terminal output reliably, honor the signal
+  timing, track resized screens, clean up temporary directories, and cover zsh
+  dash/goto/completion behavior.
 
 ### Performance
 
-- Use indexed `SqliteStore::id_for_path` in `cmd_hook` instead of loading the
-  entire index on every `cd`.
-- Skip git/kind detection on `import --dry-run` and avoid O(M*(N+M)) scans in
-  `import::apply` with `project::new_id_avoiding`.
+- The `cd` hook looks up its project through the path index instead of loading
+  the whole index on every `cd`.
+- `import --dry-run` skips git and project-kind detection.
+- `list --json` is the only list mode that loads notes and profiles; plain
+  `list` stays lean.
+
+### Documentation
+
+- README, SECURITY, plan, and AGENTS corrected and tightened: matching order,
+  `list --since` semantics, `ocd goto` behavior, stored-metadata doctor hint,
+  and the new hardening rules.
 
 ## [0.4.4] - 2026-11-15
 

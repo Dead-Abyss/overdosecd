@@ -9,26 +9,9 @@ and [README.md](README.md).
 
 ## Current state
 
-0.4.5 (2026-12-31) is the latest release — full-repository audit and
-hardening fixes (16 findings) plus ergonomic additions: absolute-path
-enforcement on jump output and import env overrides, `O_NOFOLLOW | O_NONBLOCK`
-lock files and SQLite sidecar checks, bounded config reads, multiline `enter`
-guards, `ocd --no-track`, `ocd -` previous-project jumping, `<project>:<TAB>`
-worktree branch completion (with Bash `COMP_WORDBREAKS` support),
-`list --tag`/`--pinned`, bare `info` defaulting to `$PWD`, picker note
-creation, `discovery::scan` depth semantics, picker Health/batch/cursor fixes,
-and `id_for_path` in `cmd_hook`. 0.4.4 (2026-11-15) was the full-repository review
-fixes (OCR session `3c611478`, 154 findings): bounded scoring and config, a
-stricter display-safety funnel, a crash-safe migration, locked visit counters,
-fingerprint row diffing, picker state/rendering fixes, and CI/release
-hardening. 0.4.3 was the remote-URL cap after `url.<base>.insteadOf`
-rewrites. 0.4.2 (2026-11-13) was correctness, safety, and terminal fixes from
-a full repository audit. 0.4.1 was the dependency refresh (rusqlite 0.42,
-bundled SQLite 3.54.1) and the MSRV/toolchain move to 1.100. 0.4.0 added
-themes and worktrees.
+0.4.5 (2026-12-31) is the latest release: a full-repository audit (20 findings) plus `ocd -`, `ocd goto` jumping, worktree completion, `list --tag`/`--pinned`, bare `info`, and picker notes. Earlier milestones: 0.4.4 review fixes (154 findings), 0.4.3 remote-URL cap, 0.4.2 audit fixes, 0.4.1 dependency/MSRV refresh (Rust 1.100), and 0.4.0 themes and worktrees.
 
-The CLI is complete for its original job — index, organize, inspect, jump.
-Everything below adds new capability or pays down an accepted debt.
+The CLI is complete for its original job — index, organize, inspect, jump. Everything below adds new capability or pays down an accepted debt.
 
 ## Guiding principles
 
@@ -112,6 +95,9 @@ Tasks:
   pane; `--status` bench numbers recorded.
 - [ ] 3. **Release** — CHANGELOG, README, AGENTS.md facts (status semantics,
   per-layer budgets), tick, bump, tag.
+- [ ] 4. **Fish CI smoke coverage** — extend the fish CI job with `ocd -`,
+  `--no-track`, worktree completion, and fish `enter` smoke checks (needs a
+  workflow-scoped push; deliberately left out of 0.4.5).
 
 Definition of done:
 
@@ -143,8 +129,9 @@ Definition of done:
 
 ### Decided (do not reopen)
 
-- `ocd goto foo` prints the path; the `ocd` wrapper performs the `cd`, and
-  `ocd --cmd` is the script path.
+- `ocd goto foo` jumps (the wrapper performs the `cd`), matching a plain
+  query; `ocd --cmd goto foo` and raw `overdosecd goto foo` stay print-only
+  for scripts.
 - No search daemon: process startup is a few milliseconds and exact `goto` is
   3 ms at 1k.
 - No matcher early exit: it cannot change the winner and would thin `--debug`
